@@ -1,0 +1,80 @@
+name: Weekly model retraining
+
+on:
+  schedule:
+    - cron: '0 2 * * 1'  # Every Monday at 02:00 UTC
+  workflow_dispatch:       # Manual trigger for testing
+
+jobs:
+  retrain:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Pull latest data snapshot
+        run: |
+          dvc pull data/raw/
+          echo "Data pulled: $(ls data/raw/)"
+
+      - name: Check drift-triggered retrain flag
+        run: |
+          if python -c "
+          import json, sys, pathlib
+          flag_path = pathlib.Path('data/retrain_flag.json')
+          if not flag_path.exists():
+              sys.exit(1)
+          flag = json.loads(flag_path.read_text())
+          sys.exit(0 if flag.get('retrain_needed') else 1)
+          " 2>/dev/null; then
+            echo "DRIFT_TRIGGERED=true" >> $GITHUB_ENV
+            echo "Drift-triggered retrain: $(cat data/retrain_flag.json)"
+          else
+            echo "DRIFT_TRIGGERED=false" >> $GITHUB_ENV
+            echo "Scheduled retrain (no drift flag)"
+          fi
+
+      - name: Simulate new week of data
+        run: |
+          python src/simulate_data.py --append --weeks 1
+          dvc add data/raw/
+          git config user.email "ci@demand-forecast"
+          git config user.name "CI Bot"
+          git add data/raw.dvc
+          git commit -m "data: weekly snapshot $(date +%Y-%m-%d)"
+
+      - name: Run training
+        env:
+          MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+        run: |
+          python src/train.py --output-run-id /tmp/challenger_run_id.txt
+          echo "Challenger run ID: $(cat /tmp/challenger_run_id.txt)"
+
+      - name: Champion/challenger evaluation
+        env:
+          MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+        run: |
+          CHALLENGER_RUN=$(cat /tmp/challenger_run_id.txt)
+          python src/promote.py --challenger-run-id "$CHALLENGER_RUN"
+
+      - name: Clear retrain flag on success
+        if: env.DRIFT_TRIGGERED == 'true'
+        run: |
+          echo '{"retrain_needed": false, "cleared_at": "'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"}' \
+            > data/retrain_flag.json
+
+      - name: Upload promotion log
+        uses: actions/upload-artifact@v4
+        with:
+          name: promotion-log-${{ github.run_number }}
+          path: data/promotion_log.jsonl

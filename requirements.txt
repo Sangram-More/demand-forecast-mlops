@@ -1,0 +1,28 @@
+# Data
+numpy
+pandas
+pyarrow
+
+# ML models
+prophet
+xgboost
+torch
+scikit-learn
+
+# MLOps
+mlflow
+dvc
+
+# Serving
+fastapi
+uvicorn
+pydantic
+
+# Monitoring
+evidently
+prometheus-client
+prometheus-fastapi-instrumentator
+
+# Testing
+pytest
+httpx

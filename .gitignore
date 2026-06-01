@@ -1,0 +1,53 @@
+# ── Python ────────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+
+# ── Virtual environment ───────────────────────────────────────────────────────
+.venv/
+venv/
+env/
+
+# ── Environment / secrets ─────────────────────────────────────────────────────
+.env
+.env.*
+!.env.example
+
+# ── MLflow ────────────────────────────────────────────────────────────────────
+mlruns/
+mlflow.db
+mlflow_server.log
+mlflow_server_err.log
+*.log
+
+# ── DVC cache / tmp (handled by .dvc/.gitignore, listed here for clarity) ────
+.dvc/cache/
+.dvc/tmp/
+
+# ── Runtime data ──────────────────────────────────────────────────────────────
+data/prediction_log.db
+data/traffic_log.jsonl
+data/retrain_flag.json
+logs/
+
+# ── Tests ─────────────────────────────────────────────────────────────────────
+.pytest_cache/
+tests/.test_feature_state.json
+htmlcov/
+.coverage
+
+# ── IDE / OS ──────────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# ── Project-specific exclusions ───────────────────────────────────────────────
+implement.md
+dashboards/provisioning/
