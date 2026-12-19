@@ -1,34 +1,35 @@
+# One image for the API, the monitor and the training/bootstrap jobs.
 FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# libgomp: OpenMP runtime for LightGBM / XGBoost
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 curl \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# System deps needed by prophet/pystan
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        gcc g++ \
-    && rm -rf /var/lib/apt/lists/*
-
-# ── Layer 1: PyTorch CPU-only (~700 MB vs ~2.4 GB for the default CUDA build) ─
-# Kept in its own layer so it is cached even when requirements-api.txt changes.
+# CPU-only PyTorch (~200 MB instead of ~2.5 GB with CUDA), cached in its own layer
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install --timeout 300 \
-        torch \
-        --index-url https://download.pytorch.org/whl/cpu
+    pip install torch==2.12.0 --index-url https://download.pytorch.org/whl/cpu
 
-# ── Layer 2: Remaining API runtime dependencies ────────────────────────────────
-COPY requirements-api.txt .
+COPY requirements.txt .
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install --timeout 300 -r requirements-api.txt
+    pip install -r requirements.txt
 
-# ── Application code ───────────────────────────────────────────────────────────
 COPY src/ ./src/
 COPY app/ ./app/
 COPY monitoring/ ./monitoring/
-COPY data/features/ ./data/features/
+COPY simulator/ ./simulator/
+COPY scripts/ ./scripts/
 
-ENV MLFLOW_TRACKING_URI=http://mlflow:5000
-ENV MODEL_REGISTRY_NAME=demand-forecast
-ENV PORT=8000
+RUN useradd --create-home --uid 1000 forecaster && mkdir -p /app/data && chown -R forecaster /app
+USER forecaster
 
 EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD curl -fsS http://localhost:8000/health || exit 1
 
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

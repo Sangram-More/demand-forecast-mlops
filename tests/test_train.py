@@ -1,101 +1,66 @@
-"""Unit tests for the training pipeline in src/train.py."""
-import sys
-from pathlib import Path
+"""Training utilities: metrics, sequences, LSTM, backtest protocol."""
 
 import numpy as np
 import pandas as pd
 import pytest
 
-_ROOT = Path(__file__).resolve().parent.parent
-if str(_ROOT) not in sys.path:
-    sys.path.insert(0, str(_ROOT))
-
-from src.train import DemandLSTM, _build_sequences, evaluate
+from src.forecasting import Forecaster
+from src.lstm_model import DemandLSTM
+from src.train import _build_sequences, backtest, backtest_metrics, evaluate, holdout_origins
 
 
-# ── evaluate() ────────────────────────────────────────────────────────────────
-
-def test_evaluate_perfect_prediction():
-    y = np.array([100.0, 200.0, 300.0])
-    m = evaluate(y, y)
-    assert m["mape"] == pytest.approx(0.0, abs=1e-9)
-    assert m["rmse"] == pytest.approx(0.0, abs=1e-9)
-    assert m["mae"] == pytest.approx(0.0, abs=1e-9)
-    assert m["bias"] == pytest.approx(0.0, abs=1e-9)
+def test_evaluate_known_values():
+    m = evaluate(np.array([100.0, 200.0]), np.array([110.0, 180.0]))
+    assert m["mape"] == pytest.approx(0.10)
+    assert m["wape"] == pytest.approx(30 / 300)
+    assert m["bias"] == pytest.approx(-5.0)
 
 
-def test_evaluate_known_mape():
-    y_true = np.array([100.0, 200.0])
-    y_pred = np.array([110.0, 180.0])
-    m = evaluate(y_true, y_pred)
-    expected_mape = (10.0 / 100.0 + 20.0 / 200.0) / 2  # = 0.10
-    assert m["mape"] == pytest.approx(expected_mape, rel=1e-6)
+def test_evaluate_ignores_zero_actuals_in_mape():
+    assert evaluate(np.array([0.0, 100.0]), np.array([50.0, 110.0]))["mape"] == pytest.approx(0.10)
 
 
-def test_evaluate_ignores_zero_true_values():
-    y_true = np.array([0.0, 100.0])
-    y_pred = np.array([50.0, 110.0])
-    m = evaluate(y_true, y_pred)
-    # Only the second pair contributes to MAPE
-    assert m["mape"] == pytest.approx(0.10, rel=1e-6)
+def test_holdout_origins_are_weekly_and_cover_holdout():
+    raw = pd.DataFrame({"date": pd.date_range("2023-01-01", "2023-12-31")})
+    origins = holdout_origins(raw, 4)
+    assert len(origins) == 4
+    assert origins[-1] + pd.Timedelta(days=6) == pd.Timestamp("2023-12-31")
+    assert all((b - a).days == 7 for a, b in zip(origins, origins[1:]))
 
 
-def test_evaluate_positive_bias_when_over_forecast():
-    y_true = np.array([100.0])
-    y_pred = np.array([120.0])
-    m = evaluate(y_true, y_pred)
-    assert m["bias"] > 0
+class _Naive(Forecaster):
+    """Seasonal naive: demand 7 days earlier. Must only see data before the origin."""
+
+    def predict(self, history, origin, horizon, planned=None):
+        h = history[history["date"] < origin]
+        rows = []
+        for (sku, store), g in h.groupby(["sku_id", "store_id"]):
+            last = g.sort_values("date")["demand"].to_numpy()[-7:]
+            for i in range(horizon):
+                rows.append({"sku_id": sku, "store_id": store, "date": origin + pd.Timedelta(days=i),
+                             "step": i + 1, "yhat": float(last[i % 7])})
+        return pd.DataFrame(rows)
 
 
-# ── _build_sequences() ────────────────────────────────────────────────────────
-
-def _make_series(n_days: int = 80, seed: int = 7) -> pd.DataFrame:
-    rng = np.random.default_rng(seed)
-    dates = pd.date_range("2023-01-01", periods=n_days, freq="D")
-    return pd.DataFrame(
-        {
-            "date": dates,
-            "sku_id": "SKU_001",
-            "store_id": "S01",
-            "demand": rng.integers(50, 200, size=n_days).astype(float),
-        }
-    )
+def test_backtest_protocol(raw_df):
+    origins = holdout_origins(raw_df, 3)
+    res = backtest(lambda o: _Naive(), raw_df, origins)
+    n_series = raw_df.groupby(["sku_id", "store_id"]).ngroups
+    assert len(res) == n_series * 7 * 3
+    assert set(res["origin"]) == set(origins)
+    m = backtest_metrics(res)
+    assert {"mape", "wape", "mape_h1", "mape_h7", "mape_S01"} <= set(m)
 
 
 def test_build_sequences_shape():
-    df = _make_series(80)
+    df = pd.DataFrame({"date": pd.date_range("2023-01-01", periods=80), "sku_id": "A",
+                       "store_id": "S01", "demand": np.arange(80.0)})
     X, y = _build_sequences(df, seq_len=28, horizon=7)
-    # Expected windows: 80 - 28 - 7 + 1 = 46
-    assert X.shape == (46, 28)
-    assert y.shape == (46, 7)
+    assert X.shape == (46, 28) and y.shape == (46, 7)
 
-
-def test_build_sequences_log1p_scaling():
-    df = _make_series(60)
-    X, _ = _build_sequences(df, seq_len=28, horizon=7)
-    # All values should be >= 0 (log1p of non-negative demand)
-    assert (X >= 0).all()
-
-
-def test_build_sequences_skips_short_groups():
-    short_df = _make_series(30)  # 30 < 28+7=35
-    X, y = _build_sequences(short_df, seq_len=28, horizon=7)
-    assert len(X) == 0
-
-
-# ── DemandLSTM ────────────────────────────────────────────────────────────────
 
 def test_lstm_forward_shape():
     import torch
-    model = DemandLSTM(input_size=1, hidden_size=16, num_layers=2, output_size=7)
-    x = torch.randn(4, 28, 1)  # batch=4, seq=28, features=1
-    out = model(x)
-    assert out.shape == (4, 7)
 
-
-def test_lstm_output_no_nan():
-    import torch
-    model = DemandLSTM()
-    x = torch.randn(2, 28, 1)
-    out = model(x)
-    assert not torch.isnan(out).any()
+    out = DemandLSTM(hidden_size=16)(torch.randn(4, 28, 1))
+    assert out.shape == (4, 7) and not torch.isnan(out).any()

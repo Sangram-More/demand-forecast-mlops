@@ -1,8 +1,31 @@
 [build-system]
 requires = ["setuptools>=68"]
-build-backend = "setuptools.backends.legacy:build"
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "demand-forecast"
-version = "0.1.0"
+version = "2.0.0"
+description = "Demand forecasting MLOps pipeline: backtested model selection, drift and performance monitoring, champion/challenger promotion."
 requires-python = ">=3.11"
+license = { text = "MIT" }
+
+[tool.setuptools.packages.find]
+include = ["src*", "app*", "monitoring*", "demo*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["integration: slow end-to-end tests that train real models"]
+addopts = "-m 'not integration'"
+filterwarnings = ["ignore::DeprecationWarning", "ignore::UserWarning"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["notebooks"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+ignore = ["B008", "B905", "SIM108", "UP007"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["src", "app", "monitoring", "demo", "simulator"]

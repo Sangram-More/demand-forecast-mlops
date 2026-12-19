@@ -1,80 +1,90 @@
-name: Weekly model retraining
+name: Weekly retraining
+
+# Runs every Monday 02:00 UTC (and on demand).
+#
+# Two modes, chosen automatically:
+# * Connected: secrets MLFLOW_TRACKING_URI (+ DVC remote credentials) are set.
+#   Pulls the versioned data, appends a week, retrains against the shared
+#   registry, pushes the new data version and commits data/raw.dvc.
+# * Self-contained (no secrets): regenerates the deterministic dataset, runs
+#   the full retrain + champion/challenger cycle against a throwaway local
+#   MLflow and uploads the registry and promotion log as artifacts. This keeps
+#   the pipeline continuously exercised even without cloud infrastructure.
 
 on:
   schedule:
-    - cron: '0 2 * * 1'  # Every Monday at 02:00 UTC
-  workflow_dispatch:       # Manual trigger for testing
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Retrain even if no drift/performance flag is set
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
 
 jobs:
   retrain:
     runs-on: ubuntu-latest
-
+    env:
+      MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+      CONNECTED: ${{ secrets.MLFLOW_TRACKING_URI != '' }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-          cache: 'pip'
-
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements*.txt
       - name: Install dependencies
-        run: pip install -r requirements.txt
-
-      - name: Pull latest data snapshot
         run: |
-          dvc pull data/raw/
-          echo "Data pulled: $(ls data/raw/)"
+          pip install torch==2.12.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements-dev.txt
 
-      - name: Check drift-triggered retrain flag
-        run: |
-          if python -c "
-          import json, sys, pathlib
-          flag_path = pathlib.Path('data/retrain_flag.json')
-          if not flag_path.exists():
-              sys.exit(1)
-          flag = json.loads(flag_path.read_text())
-          sys.exit(0 if flag.get('retrain_needed') else 1)
-          " 2>/dev/null; then
-            echo "DRIFT_TRIGGERED=true" >> $GITHUB_ENV
-            echo "Drift-triggered retrain: $(cat data/retrain_flag.json)"
-          else
-            echo "DRIFT_TRIGGERED=false" >> $GITHUB_ENV
-            echo "Scheduled retrain (no drift flag)"
-          fi
-
-      - name: Simulate new week of data
-        run: |
-          python src/simulate_data.py --append --weeks 1
-          dvc add data/raw/
-          git config user.email "ci@demand-forecast"
-          git config user.name "CI Bot"
-          git add data/raw.dvc
-          git commit -m "data: weekly snapshot $(date +%Y-%m-%d)"
-
-      - name: Run training
+      - name: "Connected: pull versioned data"
+        if: env.CONNECTED == 'true'
         env:
-          MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
-        run: |
-          python src/train.py --output-run-id /tmp/challenger_run_id.txt
-          echo "Challenger run ID: $(cat /tmp/challenger_run_id.txt)"
+          AWS_ACCESS_KEY_ID: ${{ secrets.DVC_AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.DVC_AWS_SECRET_ACCESS_KEY }}
+        run: dvc pull data/raw.dvc
 
-      - name: Champion/challenger evaluation
+      - name: "Self-contained: local registry + baseline champion"
+        if: env.CONNECTED != 'true'
+        run: |
+          echo "MLFLOW_TRACKING_URI=sqlite:///$PWD/mlflow.db" >> "$GITHUB_ENV"
+          export MLFLOW_TRACKING_URI="sqlite:///$PWD/mlflow.db"
+          python src/simulate_data.py
+          python src/train.py --fast --force-champion
+
+      - name: Append a week of actuals, retrain, champion/challenger
+        run: |
+          FORCE=""
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ inputs.force }}" = "true" ]; then FORCE="--force"; fi
+          python scripts/retrain.py --append-weeks 1 $FORCE --fast | tee retrain.log
+
+      - name: "Connected: version the new data"
+        if: env.CONNECTED == 'true'
         env:
-          MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.DVC_AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.DVC_AWS_SECRET_ACCESS_KEY }}
         run: |
-          CHALLENGER_RUN=$(cat /tmp/challenger_run_id.txt)
-          python src/promote.py --challenger-run-id "$CHALLENGER_RUN"
+          dvc add data/raw
+          dvc push
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/raw.dvc data/promotion_log.jsonl
+          git commit -m "data: weekly snapshot $(date -u +%Y-%m-%d)" || echo "Nothing to commit"
+          git push
 
-      - name: Clear retrain flag on success
-        if: env.DRIFT_TRIGGERED == 'true'
-        run: |
-          echo '{"retrain_needed": false, "cleared_at": "'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"}' \
-            > data/retrain_flag.json
-
-      - name: Upload promotion log
+      - name: Upload run artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: promotion-log-${{ github.run_number }}
-          path: data/promotion_log.jsonl
+          name: retrain-${{ github.run_number }}
+          path: |
+            retrain.log
+            data/promotion_log.jsonl
+            data/features/drift_calibration.json
+            mlflow.db
+          if-no-files-found: ignore

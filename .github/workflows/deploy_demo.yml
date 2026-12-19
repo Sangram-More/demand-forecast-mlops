@@ -1,0 +1,57 @@
+# Deploy the live demo to a free Hugging Face Docker Space.
+#
+# One-time setup:
+#   1. Create a Hugging Face access token with write access.
+#   2. GitHub repo -> Settings -> Secrets and variables -> Actions:
+#        secret   HF_TOKEN  = <the token>
+#        variable HF_SPACE  = <hf-username>/demand-forecasting-mlops
+# The Space is created on the first run if it does not exist.
+name: Deploy demo to Hugging Face Spaces
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [src/**, app/**, monitoring/**, simulator/**, scripts/**, demo/**, requirements.txt]
+
+concurrency:
+  group: deploy-demo
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    if: ${{ vars.HF_SPACE != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Assemble Space contents
+        run: |
+          mkdir -p space
+          cp -r src app monitoring simulator scripts demo requirements.txt space/
+          rm -rf space/demo/runtime space/demo/runtime_snapshot
+          find space -name "__pycache__" -type d -prune -exec rm -rf {} +
+          cp demo/Dockerfile space/Dockerfile
+          cp demo/README.space.md space/README.md
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Upload to the Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_SPACE: ${{ vars.HF_SPACE }}
+        run: |
+          pip install "huggingface_hub>=0.30"
+          python - <<'PY'
+          import os
+          from huggingface_hub import HfApi
+
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          repo = os.environ["HF_SPACE"]
+          api.create_repo(repo, repo_type="space", space_sdk="docker", exist_ok=True)
+          api.upload_folder(folder_path="space", repo_id=repo, repo_type="space",
+                            commit_message=f"Deploy {os.environ['GITHUB_SHA'][:7]}", delete_patterns="*")
+          print(f"Deployed: https://huggingface.co/spaces/{repo}")
+          PY

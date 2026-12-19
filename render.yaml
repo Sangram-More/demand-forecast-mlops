@@ -1,0 +1,15 @@
+# Render Blueprint for the live demo (free instance: 512 MB RAM, 0.1 CPU).
+# Render dashboard -> New -> Blueprint -> pick this repository.
+services:
+  - type: web
+    name: demand-forecast-demo
+    runtime: docker
+    plan: free
+    dockerfilePath: ./demo/Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      # One challenger model keeps "Retrain" to a few minutes on 0.1 CPU.
+      - key: DEMO_RETRAIN_ARGS
+        value: --models xgboost

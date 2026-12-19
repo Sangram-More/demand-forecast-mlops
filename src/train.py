@@ -1,561 +1,683 @@
-"""Train Prophet, XGBoost, and LSTM demand forecasting models and register the champion in MLflow."""
+"""Train Prophet, XGBoost, LightGBM and LSTM forecasters, compare them with a
+rolling-origin backtest, and register the winner in the MLflow Model Registry.
 
-# Ensure project root is on sys.path so `src.*` imports work when the file
-# is executed directly (python src/train.py) as well as as a module (-m src.train).
+Evaluation protocol
+-------------------
+* The last HOLDOUT_WEEKS weeks are a holdout. Models are fitted on data before it.
+* Forecast origins are placed every 7 days through the holdout. At every origin
+  each model forecasts the next 7 days using only data observed before that
+  origin (GBM/LSTM read the latest actuals through their inputs; Prophet is
+  refitted per origin because it cannot otherwise see new data).
+* All models are scored with the same `Forecaster.predict()` code the API uses.
+* Split-conformal 90% intervals are calibrated on the first half of the origins
+  and their empirical coverage is measured on the second half.
+* The winner (lowest backtest MAPE) is refitted on all data and registered.
+  The first model ever registered becomes `champion`; later ones get the
+  `challenger` alias and are judged by src/promote.py.
+
+Usage: python src/train.py [--fast] [--models xgboost,lightgbm] [--output-run-id FILE]
+"""
+
+from __future__ import annotations
+
 import sys
 from pathlib import Path as _Path
+
 _ROOT = _Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-import argparse
-import io
-import logging
-import os
-import pickle
-import subprocess
-import sys
-import tempfile
-from contextlib import redirect_stderr, redirect_stdout
-from datetime import datetime, timezone
-from pathlib import Path
+import argparse  # noqa: E402
+import io  # noqa: E402
+import json  # noqa: E402
+import logging  # noqa: E402
+import os  # noqa: E402
+import pickle  # noqa: E402
+import subprocess  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+from contextlib import redirect_stderr, redirect_stdout  # noqa: E402
+from dataclasses import dataclass, field  # noqa: E402
+from datetime import UTC, datetime  # noqa: E402
+from pathlib import Path  # noqa: E402
 
-import mlflow
-import mlflow.pyfunc
-import mlflow.pytorch
-import mlflow.xgboost
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
 
-# Suppress advisory-only MLflow serialization warnings that clutter training output
-logging.getLogger("mlflow.pyfunc").setLevel(logging.ERROR)
-logging.getLogger("mlflow.pytorch").setLevel(logging.ERROR)
-import numpy as np
-import pandas as pd
-import torch
-import torch.nn as nn
-import xgboost as xgb
-from torch.utils.data import DataLoader, TensorDataset
+from src.calendar_utils import retail_events  # noqa: E402
+from src.features import (  # noqa: E402
+    DRIFT_MONITORED_COLS,
+    FEATURE_COLS,
+    FeatureStore,
+    feature_matrix,
+    from_target,
+    to_target,
+)
+from src.features import MIN_LAG as HORIZON  # noqa: E402  (direct 7-day horizon)
+from src.forecasting import (  # noqa: E402
+    KEYS,
+    ConformalIntervals,
+    Forecaster,
+    GBMForecaster,
+    LSTMForecaster,
+    ProphetBundle,
+    ProphetForecaster,
+)
 
-from src.features import FEATURE_COLS, FeatureStore
+SEQ_LEN = 28  # LSTM input window (days). torch is imported only when the LSTM trains,
+              # which keeps the fast GBM path within small-instance memory limits.
 
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
+for _name in ("mlflow", "prophet", "cmdstanpy", "optuna", "lightgbm"):
+    logging.getLogger(_name).setLevel(logging.ERROR)
 
 STORES = ["S01", "S02", "S03"]
 RAW_DIR = Path("data/raw")
 FEATURES_DIR = Path("data/features")
-
 EXPERIMENT_NAME = os.getenv("MLFLOW_EXPERIMENT_NAME", "demand-forecast")
 REGISTRY_NAME = os.getenv("MODEL_REGISTRY_NAME", "demand-forecast")
 HOLDOUT_WEEKS = 8
-SEQ_LEN = 28
-HORIZON = 7
+INTERVAL_COVERAGE = 0.9
+ALL_MODELS = ["prophet", "xgboost", "lightgbm", "lstm"]
+
+__all__ = ["evaluate", "_build_sequences", "main"]
+
+
+@dataclass
+class TrainConfig:
+    models: list[str] = field(default_factory=lambda: list(ALL_MODELS))
+    holdout_weeks: int = HOLDOUT_WEEKS
+    optuna_trials: int = 25
+    lstm_epochs: int = 20
+    sku_limit: int | None = None
+    n_jobs: int = -1
+
+    @classmethod
+    def fast(cls, models: list[str] | None = None) -> TrainConfig:
+        return cls(models=models or ["xgboost", "lightgbm"], holdout_weeks=4,
+                   optuna_trials=4, lstm_epochs=2)
 
 
 # ---------------------------------------------------------------------------
-# Data loading and splitting
+# Data
 # ---------------------------------------------------------------------------
 
-def load_and_split(holdout_weeks: int = HOLDOUT_WEEKS) -> tuple:
-    """Load all stores, apply feature engineering, return four DataFrames.
-
-    Returns: (raw_train, raw_holdout, feat_train, feat_holdout)
-      raw_*  : raw demand columns — used by Prophet and LSTM
-      feat_* : feature-engineered columns — used by XGBoost
-    Also saves a reference distribution parquet for the drift detector.
-    """
-    raw_frames = []
+def load_raw(sku_limit: int | None = None) -> pd.DataFrame:
+    frames = []
     for store_id in STORES:
         df = pd.read_parquet(RAW_DIR / f"store_{store_id}.parquet")
         df["date"] = pd.to_datetime(df["date"])
-        raw_frames.append(df)
-    raw = pd.concat(raw_frames, ignore_index=True)
+        frames.append(df)
+    raw = pd.concat(frames, ignore_index=True).sort_values([*KEYS, "date"])
+    if sku_limit:
+        keep = sorted(raw["sku_id"].unique())[:sku_limit]
+        raw = raw[raw["sku_id"].isin(keep)]
+    return raw.reset_index(drop=True)
 
+
+def holdout_origins(raw: pd.DataFrame, holdout_weeks: int) -> list[pd.Timestamp]:
     max_date = raw["date"].max()
-    holdout_start = max_date - pd.Timedelta(weeks=holdout_weeks) + pd.Timedelta(days=1)
-
-    raw_train = raw[raw["date"] < holdout_start].copy()
-    raw_holdout = raw[raw["date"] >= holdout_start].copy()
-
-    # Feature engineering (fit on full dataset so encoders see all entities)
-    fs = FeatureStore()
-    full_featured = fs.fit_transform(raw)
-    feat_train = full_featured[full_featured["date"] < holdout_start].copy()
-    feat_holdout = full_featured[full_featured["date"] >= holdout_start].copy()
-
-    # Save training feature distribution for drift detector (step 7.3)
-    FEATURES_DIR.mkdir(parents=True, exist_ok=True)
-    n_sample = min(5000, len(feat_train))
-    feat_train[FEATURE_COLS].sample(n_sample, random_state=42).to_parquet(
-        FEATURES_DIR / "reference_distribution.parquet"
-    )
-
-    print(f"Train  : {len(raw_train):>7,} rows  up to {holdout_start.date() - pd.Timedelta(days=1)}")
-    print(f"Holdout: {len(raw_holdout):>7,} rows  from {holdout_start.date()}")
-    return raw_train, raw_holdout, feat_train, feat_holdout
+    start = max_date - pd.Timedelta(weeks=holdout_weeks) + pd.Timedelta(days=1)
+    return [start + pd.Timedelta(weeks=k) for k in range(holdout_weeks)]
 
 
 # ---------------------------------------------------------------------------
-# Shared metrics
+# Metrics
 # ---------------------------------------------------------------------------
 
-def evaluate(y_true: np.ndarray, y_pred: np.ndarray) -> dict:
-    """Return mape, rmse, mae, bias (all floats)."""
+def evaluate(y_true, y_pred) -> dict:
+    """mape (on y>0), wape, rmse, mae, bias (pred - actual)."""
     y_true = np.asarray(y_true, dtype=np.float64)
     y_pred = np.asarray(y_pred, dtype=np.float64)
     mask = y_true > 0
     mape = float(np.mean(np.abs((y_true[mask] - y_pred[mask]) / y_true[mask])))
-    rmse = float(np.sqrt(np.mean((y_true - y_pred) ** 2)))
-    mae = float(np.mean(np.abs(y_true - y_pred)))
-    bias = float(np.mean(y_pred - y_true))
-    return {"mape": mape, "rmse": rmse, "mae": mae, "bias": bias}
+    denom = np.abs(y_true).sum()
+    wape = float(np.abs(y_true - y_pred).sum() / denom) if denom > 0 else float("nan")
+    return {
+        "mape": mape,
+        "wape": wape,
+        "rmse": float(np.sqrt(np.mean((y_true - y_pred) ** 2))),
+        "mae": float(np.mean(np.abs(y_true - y_pred))),
+        "bias": float(np.mean(y_pred - y_true)),
+    }
+
+
+def backtest_metrics(residuals: pd.DataFrame) -> dict:
+    m = evaluate(residuals["y"], residuals["yhat"])
+    for step, g in residuals.groupby("step"):
+        m[f"mape_h{int(step)}"] = evaluate(g["y"], g["yhat"])["mape"]
+    for store, g in residuals.groupby("store_id"):
+        m[f"mape_{store}"] = evaluate(g["y"], g["yhat"])["mape"]
+    return m
+
+
+# ---------------------------------------------------------------------------
+# Rolling-origin backtest
+# ---------------------------------------------------------------------------
+
+def backtest(
+    forecaster_for_origin,
+    raw: pd.DataFrame,
+    origins: list[pd.Timestamp],
+    horizon: int = HORIZON,
+) -> pd.DataFrame:
+    """Run forecaster_for_origin(origin) -> Forecaster at every origin.
+
+    Planned covariates (price, promotion) for the forecast window are taken
+    from the data, i.e. promotions are treated as known in advance.
+    Returns residual rows [sku_id, store_id, date, step, origin, y, yhat].
+    """
+    parts = []
+    for origin in origins:
+        fc: Forecaster = forecaster_for_origin(origin)
+        window = raw[(raw["date"] >= origin) & (raw["date"] < origin + pd.Timedelta(days=horizon))]
+        preds = fc.predict(raw, origin, horizon, planned=window)
+        merged = preds.merge(
+            window[[*KEYS, "date", "demand"]].rename(columns={"demand": "y"}),
+            on=[*KEYS, "date"], how="inner",
+        )
+        merged["origin"] = origin
+        parts.append(merged)
+    return pd.concat(parts, ignore_index=True)
+
+
+# ---------------------------------------------------------------------------
+# Gradient boosting (XGBoost + LightGBM)
+# ---------------------------------------------------------------------------
+
+def _gbm_split(feat: pd.DataFrame, val_weeks: int = 8):
+    cut = feat["date"].max() - pd.Timedelta(weeks=val_weeks)
+    tr, va = feat[feat["date"] <= cut], feat[feat["date"] > cut]
+    return feature_matrix(tr), to_target(tr), feature_matrix(va), to_target(va), va
+
+
+def train_xgboost(feat_train: pd.DataFrame, params: dict | None = None):
+    import xgboost as xgb
+
+    params = params or {}
+    X_tr, y_tr, X_va, y_va, _ = _gbm_split(feat_train)
+    model = xgb.XGBRegressor(
+        n_estimators=params.get("n_estimators", 1500),
+        max_depth=params.get("max_depth", 7),
+        learning_rate=params.get("learning_rate", 0.05),
+        subsample=0.8, colsample_bytree=0.8, min_child_weight=5,
+        early_stopping_rounds=50, eval_metric="mae", random_state=42,
+        verbosity=0, n_jobs=-1,
+    )
+    model.fit(X_tr, y_tr, eval_set=[(X_va, y_va)], verbose=False)
+    best = int(model.best_iteration) + 1
+    return model, {"max_depth": 7, "learning_rate": 0.05, "best_iteration": best}
+
+
+def refit_xgboost(feat_all: pd.DataFrame, info: dict):
+    import xgboost as xgb
+
+    model = xgb.XGBRegressor(
+        n_estimators=max(50, int(info["best_iteration"] * 1.1)),
+        max_depth=info["max_depth"], learning_rate=info["learning_rate"],
+        subsample=0.8, colsample_bytree=0.8, min_child_weight=5,
+        random_state=42, verbosity=0, n_jobs=-1,
+    )
+    model.fit(feature_matrix(feat_all), to_target(feat_all))
+    return model
+
+
+def train_lightgbm(feat_train: pd.DataFrame, n_trials: int):
+    """LightGBM tuned with Optuna (TPE) on a time-ordered validation window."""
+    import lightgbm as lgb
+    import optuna
+
+    X_tr, y_tr, X_va, y_va, va = _gbm_split(feat_train)
+
+    def make(params: dict) -> lgb.LGBMRegressor:
+        return lgb.LGBMRegressor(n_estimators=3000, random_state=42, verbose=-1, n_jobs=-1, **params)
+
+    def objective(trial: optuna.Trial) -> float:
+        params = {
+            "learning_rate": trial.suggest_float("learning_rate", 0.02, 0.2, log=True),
+            "num_leaves": trial.suggest_int("num_leaves", 15, 255, log=True),
+            "min_child_samples": trial.suggest_int("min_child_samples", 5, 100, log=True),
+            "feature_fraction": trial.suggest_float("feature_fraction", 0.5, 1.0),
+            "bagging_fraction": trial.suggest_float("bagging_fraction", 0.5, 1.0),
+            "bagging_freq": 1,
+            "lambda_l2": trial.suggest_float("lambda_l2", 1e-3, 10.0, log=True),
+        }
+        m = make(params)
+        m.fit(X_tr, y_tr, eval_X=(X_va,), eval_y=(y_va,), eval_metric="l1",
+              callbacks=[lgb.early_stopping(50, verbose=False)])
+        trial.set_user_attr("best_iteration", int(m.best_iteration_ or 3000))
+        return evaluate(va["demand"], from_target(m.predict(X_va), va))["mape"]
+
+    study = optuna.create_study(direction="minimize",
+                                sampler=optuna.samplers.TPESampler(seed=42))
+    study.optimize(objective, n_trials=n_trials, show_progress_bar=False)
+    best = dict(study.best_params, bagging_freq=1)
+    best_iter = study.best_trial.user_attrs["best_iteration"]
+    print(f"  Optuna: {n_trials} trials, best val MAPE={study.best_value:.4f}  {best}")
+
+    model = lgb.LGBMRegressor(n_estimators=best_iter, random_state=42, verbose=-1, n_jobs=-1, **best)
+    model.fit(np.vstack([X_tr, X_va]), np.concatenate([y_tr, y_va]))
+    return model, {**best, "best_iteration": best_iter, "optuna_trials": n_trials,
+                   "optuna_best_val_mape": study.best_value}
+
+
+def refit_lightgbm(feat_all: pd.DataFrame, info: dict):
+    import lightgbm as lgb
+
+    params = {k: info[k] for k in ("learning_rate", "num_leaves", "min_child_samples",
+                                   "feature_fraction", "bagging_fraction", "bagging_freq",
+                                   "lambda_l2")}
+    model = lgb.LGBMRegressor(n_estimators=max(50, int(info["best_iteration"] * 1.1)),
+                              random_state=42, verbose=-1, n_jobs=-1, **params)
+    model.fit(feature_matrix(feat_all), to_target(feat_all))
+    return model
 
 
 # ---------------------------------------------------------------------------
 # Prophet
 # ---------------------------------------------------------------------------
 
-def train_prophet(raw_train: pd.DataFrame, raw_holdout: pd.DataFrame) -> tuple:
-    """Train one Prophet model per SKU+store (60 total). Return (models_dict, metrics)."""
-    from prophet import Prophet  # local import — slow to import, keep out of module scope
-
-    logging.getLogger("prophet").setLevel(logging.ERROR)
-    logging.getLogger("cmdstanpy").setLevel(logging.ERROR)
-
-    models: dict[tuple, object] = {}
-    y_trues: list[float] = []
-    y_preds: list[float] = []
-
-    groups = list(raw_train.groupby(["sku_id", "store_id"]))
-    total = len(groups)
-
-    for idx, ((sku_id, store_id), grp) in enumerate(groups, 1):
-        if idx == 1 or idx % 10 == 0:
-            print(f"  Prophet [{idx:2d}/{total}] fitting ({sku_id}, {store_id}) ...")
-
-        prophet_df = (
-            grp[["date", "demand"]]
-            .rename(columns={"date": "ds", "demand": "y"})
-            .sort_values("ds")
-        )
-        m = Prophet(
-            yearly_seasonality=True,
-            weekly_seasonality=True,
-            daily_seasonality=False,
-            seasonality_mode="multiplicative",
-        )
-        # Suppress Stan stdout / stderr
-        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            m.fit(prophet_df)
-
-        holdout_grp = (
-            raw_holdout[
-                (raw_holdout["sku_id"] == sku_id) & (raw_holdout["store_id"] == store_id)
-            ]
-            .sort_values("date")
-        )
-        if holdout_grp.empty:
-            continue
-
-        future = m.make_future_dataframe(periods=len(holdout_grp))
-        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            forecast = m.predict(future)
-
-        pred_by_date = forecast.set_index("ds")["yhat"]
-        preds = [
-            pred_by_date.get(pd.Timestamp(d), np.nan)
-            for d in holdout_grp["date"]
-        ]
-
-        y_trues.extend(holdout_grp["demand"].tolist())
-        y_preds.extend(preds)
-        models[(sku_id, store_id)] = m
-
-    metrics = evaluate(np.array(y_trues), np.array(y_preds))
-    return models, metrics
+def _prophet_holidays(raw: pd.DataFrame) -> pd.DataFrame:
+    ev = retail_events(raw["date"].dt.year.min(), raw["date"].dt.year.max() + 1)
+    return ev.rename(columns={"date": "ds", "event": "holiday"})
 
 
-# ---------------------------------------------------------------------------
-# XGBoost
-# ---------------------------------------------------------------------------
+def _fit_one_prophet(key, grp: pd.DataFrame, holidays_df: pd.DataFrame):
+    from prophet import Prophet
 
-def train_xgboost(feat_train: pd.DataFrame, feat_holdout: pd.DataFrame) -> tuple:
-    """Train a single XGBoost model on lag+calendar features. Return (model, metrics)."""
-    X_train = feat_train[FEATURE_COLS].values.astype(np.float32)
-    y_train = feat_train["demand"].values.astype(np.float32)
-    X_holdout = feat_holdout[FEATURE_COLS].values.astype(np.float32)
-    y_holdout = feat_holdout["demand"].values.astype(np.float32)
+    logging.getLogger("cmdstanpy").disabled = True
+    logging.getLogger("prophet").disabled = True
+    df = grp.rename(columns={"date": "ds", "demand": "y"})[["ds", "y", "promotion_flag"]]
+    m = Prophet(yearly_seasonality=True, weekly_seasonality=True, daily_seasonality=False,
+                seasonality_mode="multiplicative", holidays=holidays_df)
+    m.add_regressor("promotion_flag", mode="multiplicative")
+    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        m.fit(df)
+    return key, m
 
-    # Chronological validation split — last 10% of training rows
-    val_cut = int(len(X_train) * 0.90)
-    X_tr, y_tr = X_train[:val_cut], y_train[:val_cut]
-    X_val, y_val = X_train[val_cut:], y_train[val_cut:]
 
-    model = xgb.XGBRegressor(
-        n_estimators=500,
-        max_depth=6,
-        learning_rate=0.05,
-        subsample=0.8,
-        colsample_bytree=0.8,
-        early_stopping_rounds=20,
-        eval_metric="mae",
-        random_state=42,
-        verbosity=0,
+def fit_prophet(train: pd.DataFrame, holidays_df: pd.DataFrame, n_jobs: int = -1) -> dict:
+    from joblib import Parallel, delayed
+
+    results = Parallel(n_jobs=n_jobs)(
+        delayed(_fit_one_prophet)(k, g, holidays_df) for k, g in train.groupby(KEYS)
     )
-    model.fit(X_tr, y_tr, eval_set=[(X_val, y_val)], verbose=False)
-    print(f"  XGBoost best iteration: {model.best_iteration}")
-
-    y_pred = model.predict(X_holdout)
-    return model, evaluate(y_holdout, y_pred)
+    return dict(results)
 
 
 # ---------------------------------------------------------------------------
 # LSTM
 # ---------------------------------------------------------------------------
 
-class DemandLSTM(nn.Module):
-    """2-layer LSTM: (batch, seq_len, 1) → (batch, horizon)."""
-
-    def __init__(
-        self,
-        input_size: int = 1,
-        hidden_size: int = 64,
-        num_layers: int = 2,
-        output_size: int = HORIZON,
-        dropout: float = 0.2,
-    ) -> None:
-        super().__init__()
-        self.lstm = nn.LSTM(
-            input_size=input_size,
-            hidden_size=hidden_size,
-            num_layers=num_layers,
-            batch_first=True,
-            dropout=dropout if num_layers > 1 else 0.0,
-        )
-        self.fc = nn.Linear(hidden_size, output_size)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out, _ = self.lstm(x)          # (batch, seq_len, hidden)
-        return self.fc(out[:, -1, :])  # (batch, output_size)
-
-
-def _build_sequences(
-    demand_df: pd.DataFrame, seq_len: int, horizon: int
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return sliding-window (X, y) arrays with log1p-scaled demand."""
+def _build_sequences(demand_df: pd.DataFrame, seq_len: int, horizon: int):
+    """Sliding-window (X, y) arrays of log1p demand per series."""
     seqs, targets = [], []
-    for _, grp in demand_df.groupby(["sku_id", "store_id"]):
-        vals = np.log1p(
-            grp.sort_values("date")["demand"].values.astype(np.float32)
-        )
+    for _, grp in demand_df.groupby(KEYS):
+        vals = np.log1p(grp.sort_values("date")["demand"].to_numpy(dtype=np.float32))
         if len(vals) < seq_len + horizon:
             continue
         for i in range(len(vals) - seq_len - horizon + 1):
-            seqs.append(vals[i : i + seq_len])
-            targets.append(vals[i + seq_len : i + seq_len + horizon])
+            seqs.append(vals[i:i + seq_len])
+            targets.append(vals[i + seq_len:i + seq_len + horizon])
     return np.array(seqs, dtype=np.float32), np.array(targets, dtype=np.float32)
 
 
-def train_lstm(
-    raw_train: pd.DataFrame,
-    raw_holdout: pd.DataFrame,
-    seq_len: int = SEQ_LEN,
-    horizon: int = HORIZON,
-    epochs: int = 20,
-    batch_size: int = 256,
-) -> tuple:
-    """Train LSTM on 28-day sequences → 7-day forecasts. Return (model, metrics)."""
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+def train_lstm(train: pd.DataFrame, epochs: int, batch_size: int = 256):
+    import torch
+    import torch.nn as nn
+    from torch.utils.data import DataLoader, TensorDataset
 
-    seqs, targets = _build_sequences(raw_train, seq_len, horizon)
-    X = torch.tensor(seqs).unsqueeze(-1)   # (N, seq_len, 1)
-    y = torch.tensor(targets)              # (N, horizon)
-    loader = DataLoader(TensorDataset(X, y), batch_size=batch_size, shuffle=True, num_workers=0)
+    from src.lstm_model import DemandLSTM
 
-    model = DemandLSTM().to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
-    criterion = nn.MSELoss()
-
+    torch.manual_seed(42)
+    seqs, targets = _build_sequences(train, SEQ_LEN, HORIZON)
+    loader = DataLoader(TensorDataset(torch.tensor(seqs).unsqueeze(-1), torch.tensor(targets)),
+                        batch_size=batch_size, shuffle=True)
+    model = DemandLSTM()
+    opt = torch.optim.Adam(model.parameters(), lr=1e-3)
+    loss_fn = nn.MSELoss()
     model.train()
     for epoch in range(epochs):
-        epoch_loss = 0.0
+        total = 0.0
         for xb, yb in loader:
-            xb, yb = xb.to(device), yb.to(device)
-            optimizer.zero_grad()
-            loss = criterion(model(xb), yb)
+            opt.zero_grad()
+            loss = loss_fn(model(xb), yb)
             loss.backward()
-            optimizer.step()
-            epoch_loss += loss.item()
-        if (epoch + 1) % 5 == 0:
-            print(f"  LSTM epoch {epoch + 1:2d}/{epochs}  loss={epoch_loss / len(loader):.4f}")
-
-    # Rolling-horizon holdout evaluation (7-day steps, teacher-forced context)
-    model.eval()
-    y_trues: list[float] = []
-    y_preds: list[float] = []
-
-    for (sku_id, store_id), holdout_grp in raw_holdout.groupby(["sku_id", "store_id"]):
-        holdout_vals = (
-            holdout_grp.sort_values("date")["demand"].values.astype(np.float32)
-        )
-        train_vals = (
-            raw_train[
-                (raw_train["sku_id"] == sku_id) & (raw_train["store_id"] == store_id)
-            ]
-            .sort_values("date")["demand"]
-            .values.astype(np.float32)
-        )
-
-        context_log = np.log1p(train_vals[-seq_len:])
-
-        for start in range(0, len(holdout_vals), horizon):
-            inp = (
-                torch.tensor(context_log)
-                .unsqueeze(0).unsqueeze(-1)
-                .to(device)
-            )
-            with torch.no_grad():
-                pred_log = model(inp).squeeze().cpu().numpy()
-
-            pred_actual = np.expm1(pred_log)
-            actual = holdout_vals[start : start + horizon]
-            n = min(horizon, len(actual))
-
-            y_trues.extend(actual[:n].tolist())
-            y_preds.extend(pred_actual[:n].tolist())
-
-            # Advance context using real observations (teacher forcing)
-            context_log = np.concatenate(
-                [context_log[n:], np.log1p(actual[:n])]
-            )
-
-    return model.cpu(), evaluate(np.array(y_trues), np.array(y_preds))
+            opt.step()
+            total += loss.item()
+        if (epoch + 1) % 5 == 0 or epoch + 1 == epochs:
+            print(f"  LSTM epoch {epoch + 1:2d}/{epochs}  loss={total / len(loader):.4f}")
+    return model.eval()
 
 
 # ---------------------------------------------------------------------------
-# Prophet MLflow pyfunc wrapper
-# ---------------------------------------------------------------------------
-
-class _ProphetPyfunc(mlflow.pyfunc.PythonModel):
-    """Wraps a {(sku_id, store_id): Prophet} dict as an MLflow pyfunc model."""
-
-    def load_context(self, context: mlflow.pyfunc.PythonModelContext) -> None:
-        with open(context.artifacts["prophet_models"], "rb") as fh:
-            self._models: dict = pickle.load(fh)
-
-    def predict(
-        self,
-        context: mlflow.pyfunc.PythonModelContext,
-        model_input: pd.DataFrame,
-    ) -> pd.DataFrame:
-        """model_input: DataFrame with columns sku_id, store_id, ds."""
-        rows = []
-        for _, row in model_input.iterrows():
-            key = (str(row["sku_id"]), str(row["store_id"]))
-            m = self._models.get(key)
-            if m is None:
-                rows.append({"ds": row.get("ds"), "yhat": np.nan})
-                continue
-            future = pd.DataFrame({"ds": [pd.Timestamp(row["ds"])]})
-            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                forecast = m.predict(future)
-            rows.append({"ds": row["ds"], "yhat": float(forecast["yhat"].iloc[0])})
-        return pd.DataFrame(rows)
-
-
-# ---------------------------------------------------------------------------
-# MLflow run logging helpers
+# MLflow logging
 # ---------------------------------------------------------------------------
 
 def _git_hash() -> str:
     try:
-        return (
-            subprocess.check_output(
-                ["git", "rev-parse", "--short", "HEAD"],
-                stderr=subprocess.DEVNULL,
-            )
-            .decode()
-            .strip()
-        )
+        return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"],
+                                       stderr=subprocess.DEVNULL).decode().strip()
     except Exception:
         return "no-git"
 
 
-def _ts() -> str:
-    return datetime.now().strftime("%Y%m%d_%H%M%S")
+def _data_hash(raw: pd.DataFrame) -> str:
+    return str(pd.util.hash_pandas_object(raw[["date", *KEYS, "demand"]], index=False).sum())[-12:]
 
 
-def _log_prophet_run(models: dict, metrics: dict, train_rows: int) -> str:
-    with mlflow.start_run(run_name=f"prophet_{_ts()}") as run:
-        mlflow.log_params({
-            "model_type": "prophet",
-            "train_rows": train_rows,
-            "holdout_weeks": HOLDOUT_WEEKS,
-            "n_sku_models": len(models),
-            "seasonality_mode": "multiplicative",
-            "data_version": _git_hash(),
-        })
-        mlflow.log_metrics(metrics)
-        mlflow.set_tags({"model_type": "prophet", "mape": f"{metrics['mape']:.4f}"})
+def _backtest_plot(residuals: pd.DataFrame, path: Path, title: str) -> None:
+    import matplotlib
 
-        with tempfile.TemporaryDirectory() as tmp:
-            pkl = Path(tmp) / "prophet_models.pkl"
-            with open(pkl, "wb") as fh:
-                pickle.dump(models, fh)
-            mlflow.pyfunc.log_model(
-                name="model",
-                python_model=_ProphetPyfunc(),
-                artifacts={"prophet_models": str(pkl)},
-            )
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+    agg = residuals.groupby("date")[["y", "yhat"]].sum()
+    axes[0].plot(agg.index, agg["y"], label="actual", color="#222")
+    axes[0].plot(agg.index, agg["yhat"], label="forecast", color="#2a7de1")
+    axes[0].set_title(f"{title}: total daily demand, holdout")
+    axes[0].legend()
+    axes[0].tick_params(axis="x", rotation=30)
+    by_step = residuals.groupby("step").apply(
+        lambda g: evaluate(g["y"], g["yhat"])["mape"], include_groups=False)
+    axes[1].bar(by_step.index, by_step.values * 100, color="#2a7de1")
+    axes[1].set_title("MAPE by horizon step (%)")
+    axes[1].set_xlabel("days ahead")
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
+@dataclass
+class Candidate:
+    model_type: str
+    residuals: pd.DataFrame
+    metrics: dict
+    intervals: ConformalIntervals
+    params: dict
+    run_id: str = ""
+
+
+def _calibrate(residuals: pd.DataFrame, origins: list[pd.Timestamp]):
+    """Calibrate on the first half of origins, measure coverage on the second half,
+    then recalibrate on everything for serving."""
+    half = origins[: max(1, len(origins) // 2)]
+    cal = residuals[residuals["origin"].isin(half)]
+    test = residuals[~residuals["origin"].isin(half)]
+    coverage = float("nan")
+    if not test.empty:
+        coverage = ConformalIntervals.fit(cal, INTERVAL_COVERAGE).coverage_of(test)
+    return ConformalIntervals.fit(residuals, INTERVAL_COVERAGE), coverage
+
+
+def _write_config(tmp: Path, model_type: str, fs: FeatureStore | None,
+                  intervals: ConformalIntervals, extra: dict) -> Path:
+    cfg = {
+        "model_type": model_type,
+        "feature_state": fs.to_state() if fs else None,
+        "drift_monitored_cols": DRIFT_MONITORED_COLS,
+        "conformal": intervals.to_dict(),
+        "horizon": HORIZON,
+        **extra,
+    }
+    p = tmp / "forecast_config.json"
+    p.write_text(json.dumps(cfg, indent=2, default=str))
+    return p
+
+
+def log_candidate(cand: Candidate, raw_meta: dict, tags: dict | None = None,
+                  model_obj=None, fs: FeatureStore | None = None, run_name: str | None = None) -> str:
+    """Log one model run (params, backtest metrics, plots, config, model artifact)."""
+    import mlflow
+
+    with mlflow.start_run(run_name=run_name or f"{cand.model_type}_{datetime.now():%Y%m%d_%H%M%S}") as run:
+        mlflow.log_params({"model_type": cand.model_type, **raw_meta,
+                           **{k: v for k, v in cand.params.items() if not isinstance(v, (dict, list))}})
+        mlflow.log_metrics({k: v for k, v in cand.metrics.items() if np.isfinite(v)})
+        mlflow.set_tags({"model_type": cand.model_type, "git_commit": _git_hash(), **(tags or {})})
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tmp = Path(tmp_s)
+            res_path = tmp / "backtest_residuals.parquet"
+            cand.residuals.to_parquet(res_path, index=False)
+            mlflow.log_artifact(str(res_path))
+            plot = tmp / "backtest.png"
+            _backtest_plot(cand.residuals, plot, cand.model_type)
+            mlflow.log_artifact(str(plot))
+            mlflow.log_artifact(str(_write_config(tmp, cand.model_type, fs, cand.intervals,
+                                                  {"train_end": raw_meta.get("train_end")})))
+            if model_obj is not None:
+                _log_model(cand.model_type, model_obj, tmp)
         return run.info.run_id
 
 
-def _log_xgboost_run(model: xgb.XGBRegressor, metrics: dict, train_rows: int) -> str:
-    with mlflow.start_run(run_name=f"xgboost_{_ts()}") as run:
-        mlflow.log_params({
-            "model_type": "xgboost",
-            "train_rows": train_rows,
-            "holdout_weeks": HOLDOUT_WEEKS,
-            "n_estimators": 500,
-            "best_iteration": model.best_iteration,
-            "max_depth": 6,
-            "learning_rate": 0.05,
-            "features": ",".join(FEATURE_COLS),
-            "data_version": _git_hash(),
-        })
-        mlflow.log_metrics(metrics)
-        mlflow.set_tags({"model_type": "xgboost", "mape": f"{metrics['mape']:.4f}"})
-        mlflow.xgboost.log_model(xgb_model=model, name="model")
-        return run.info.run_id
+def _log_model(model_type: str, model_obj, tmp: Path) -> None:
+    import mlflow
+
+    if model_type == "xgboost":
+        import mlflow.xgboost
+        mlflow.xgboost.log_model(model_obj, name="model")
+    elif model_type == "lightgbm":
+        import mlflow.lightgbm
+        mlflow.lightgbm.log_model(model_obj, name="model")
+    elif model_type == "lstm":
+        import mlflow.pytorch
+        mlflow.pytorch.log_model(model_obj, name="model")
+    elif model_type == "prophet":
+        pkl = tmp / "prophet_models.pkl"
+        with open(pkl, "wb") as fh:
+            pickle.dump(ProphetBundle(model_obj), fh)
+        mlflow.log_artifact(str(pkl))
+        mlflow.pyfunc.log_model(name="model", python_model=_ProphetPyfunc(),
+                                artifacts={"prophet_models": str(pkl)})
 
 
-def _log_lstm_run(model: DemandLSTM, metrics: dict, train_rows: int) -> str:
-    with mlflow.start_run(run_name=f"lstm_{_ts()}") as run:
-        mlflow.log_params({
-            "model_type": "lstm",
-            "train_rows": train_rows,
-            "holdout_weeks": HOLDOUT_WEEKS,
-            "seq_len": SEQ_LEN,
-            "horizon": HORIZON,
-            "hidden_size": 64,
-            "num_layers": 2,
-            "dropout": 0.2,
-            "epochs": 20,
-            "batch_size": 256,
-            "data_version": _git_hash(),
-        })
-        mlflow.log_metrics(metrics)
-        mlflow.set_tags({"model_type": "lstm", "mape": f"{metrics['mape']:.4f}"})
-        mlflow.pytorch.log_model(pytorch_model=model, name="model")
-        return run.info.run_id
+try:
+    import mlflow.pyfunc as _pyfunc
 
+    class _ProphetPyfunc(_pyfunc.PythonModel):
+        """pyfunc view of the Prophet bundle: input [sku_id, store_id, ds, promotion_flag]."""
 
-# ---------------------------------------------------------------------------
-# Champion registration
-# ---------------------------------------------------------------------------
+        def load_context(self, context):
+            with open(context.artifacts["prophet_models"], "rb") as fh:
+                self._models = pickle.load(fh).models
 
-def register_best_model(
-    run_ids: dict[str, str],
-    all_metrics: dict[str, dict],
-    set_alias: bool = True,
-) -> str:
-    """Register the lowest-MAPE run to the Model Registry.
-
-    set_alias=True  (initial manual run): also sets the 'champion' alias immediately.
-    set_alias=False (CI/CD run): registers only — promote.py decides the alias.
-    """
-    print("\n--- Holdout MAPE comparison ---")
-    for mtype, m in all_metrics.items():
-        print(f"  {mtype:<10}  MAPE={m['mape']:.4f}  RMSE={m['rmse']:.2f}")
-
-    best_type = min(all_metrics, key=lambda t: all_metrics[t]["mape"])
-    best_run_id = run_ids[best_type]
-    best_mape = all_metrics[best_type]["mape"]
-    print(f"\nWinner: {best_type}  (MAPE={best_mape:.4f})")
-
-    mv = mlflow.register_model(
-        model_uri=f"runs:/{best_run_id}/model",
-        name=REGISTRY_NAME,
-    )
-
-    client = mlflow.MlflowClient()
-    client.set_model_version_tag(REGISTRY_NAME, mv.version, "model_type", best_type)
-    client.set_model_version_tag(REGISTRY_NAME, mv.version, "mape", f"{best_mape:.4f}")
-    client.set_model_version_tag(REGISTRY_NAME, mv.version, "data_version", _git_hash())
-
-    if set_alias:
-        client.set_registered_model_alias(REGISTRY_NAME, "champion", mv.version)
-        client.set_model_version_tag(
-            REGISTRY_NAME, mv.version, "promoted_at",
-            datetime.now(tz=timezone.utc).isoformat(),
-        )
-        print(f"Registered as '{REGISTRY_NAME}' version {mv.version} with alias 'champion'")
-    else:
-        print(
-            f"Registered as '{REGISTRY_NAME}' version {mv.version}  "
-            f"(alias deferred to promote.py)"
-        )
-    return best_run_id
+        def predict(self, context, model_input: pd.DataFrame, params=None) -> pd.DataFrame:
+            out = []
+            for (sku, store), g in model_input.groupby(KEYS, sort=False):
+                m = self._models.get((sku, store))
+                if m is None:
+                    continue
+                inp = g[["ds"]].assign(promotion_flag=g.get("promotion_flag", 0))
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    fc = m.predict(inp)
+                out.append(pd.DataFrame({"sku_id": sku, "store_id": store,
+                                         "ds": fc["ds"], "yhat": fc["yhat"].clip(lower=0)}))
+            return pd.concat(out, ignore_index=True) if out else pd.DataFrame()
+except ImportError:  # pragma: no cover
+    _ProphetPyfunc = None
 
 
 # ---------------------------------------------------------------------------
-# Entry point
+# Registration
 # ---------------------------------------------------------------------------
 
-def main(output_run_id: str | None = None) -> str:
-    mlflow.set_tracking_uri(os.getenv("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000"))
+def register(run_id: str, model_type: str, metrics: dict, train_end: str,
+             force_champion: bool = False) -> tuple[str, str]:
+    """Register runs:/<run_id>/model. Returns (version, alias_set)."""
+    import mlflow
+    from mlflow import MlflowClient
+
+    client = MlflowClient()
+    mv = mlflow.register_model(model_uri=f"runs:/{run_id}/model", name=REGISTRY_NAME)
+    for k, v in {"model_type": model_type, "mape": f"{metrics['mape']:.4f}",
+                 "train_end": train_end, "git_commit": _git_hash()}.items():
+        client.set_model_version_tag(REGISTRY_NAME, mv.version, k, v)
+
+    try:
+        client.get_model_version_by_alias(REGISTRY_NAME, "champion")
+        has_champion = True
+    except Exception:
+        has_champion = False
+
+    alias = "champion" if (force_champion or not has_champion) else "challenger"
+    client.set_registered_model_alias(REGISTRY_NAME, alias, mv.version)
+    if alias == "champion":
+        client.set_model_version_tag(REGISTRY_NAME, mv.version, "promoted_at",
+                                     datetime.now(tz=UTC).isoformat())
+    print(f"Registered {REGISTRY_NAME} v{mv.version} ({model_type}) with alias '{alias}'")
+    return str(mv.version), alias
+
+
+# ---------------------------------------------------------------------------
+# Orchestration
+# ---------------------------------------------------------------------------
+
+def run_training(cfg: TrainConfig, force_champion: bool = False) -> dict:
+    import mlflow
+
     mlflow.set_experiment(EXPERIMENT_NAME)
+    t_start = time.time()
+    raw = load_raw(cfg.sku_limit)
+    origins = holdout_origins(raw, cfg.holdout_weeks)
+    holdout_start = origins[0]
+    train = raw[raw["date"] < holdout_start]
+    print(f"Data: {len(raw):,} rows, {raw['date'].min().date()} -> {raw['date'].max().date()}")
+    print(f"Backtest: {len(origins)} weekly origins from {holdout_start.date()}, horizon {HORIZON}d")
 
-    print("=" * 60)
-    print("=== Loading and splitting data ===")
-    raw_train, raw_holdout, feat_train, feat_holdout = load_and_split()
+    fs = FeatureStore()
+    fs.fit(raw)  # entity vocabulary only; no target statistics are learned
+    feat_all = fs.transform(raw)
+    feat_train = feat_all[feat_all["date"] < holdout_start]
 
-    run_ids: dict[str, str] = {}
-    all_metrics: dict[str, dict] = {}
+    # Drift reference (training-period features) + empirically calibrated PSI threshold
+    from monitoring.drift import calibrate_threshold
 
-    # ---- Prophet --------------------------------------------------------
-    print("\n=== Training Prophet (60 SKU+store models) ===")
-    prophet_models, prophet_metrics = train_prophet(raw_train, raw_holdout)
-    print(f"  => holdout MAPE={prophet_metrics['mape']:.4f}")
-    run_ids["prophet"] = _log_prophet_run(prophet_models, prophet_metrics, len(raw_train))
-    all_metrics["prophet"] = prophet_metrics
+    FEATURES_DIR.mkdir(parents=True, exist_ok=True)
+    reference = feat_train[["date", "store_id", *DRIFT_MONITORED_COLS]].reset_index(drop=True)
+    reference.to_parquet(FEATURES_DIR / "reference_distribution.parquet", index=False)
+    calibration = calibrate_threshold(reference, DRIFT_MONITORED_COLS)
+    (FEATURES_DIR / "drift_calibration.json").write_text(json.dumps(calibration, indent=2))
+    print(f"Drift threshold: PSI > {calibration['threshold']:.2f} "
+          f"(p{calibration['quantile'] * 100:.0f} of {calibration['n_windows']} historical windows)")
 
-    # ---- XGBoost --------------------------------------------------------
-    print("\n=== Training XGBoost ===")
-    xgb_model, xgb_metrics = train_xgboost(feat_train, feat_holdout)
-    print(f"  => holdout MAPE={xgb_metrics['mape']:.4f}")
-    run_ids["xgboost"] = _log_xgboost_run(xgb_model, xgb_metrics, len(feat_train))
-    all_metrics["xgboost"] = xgb_metrics
+    raw_meta = {
+        "data_rows": len(raw), "data_hash": _data_hash(raw),
+        "train_end": str((holdout_start - pd.Timedelta(days=1)).date()),
+        "holdout_start": str(holdout_start.date()), "n_origins": len(origins),
+        "horizon": HORIZON, "n_features": len(FEATURE_COLS),
+        "drift_psi_threshold": round(calibration["threshold"], 4),
+    }
+    candidates: dict[str, Candidate] = {}
+    fitted: dict[str, tuple] = {}
 
-    # ---- LSTM -----------------------------------------------------------
-    print("\n=== Training LSTM ===")
-    lstm_model, lstm_metrics = train_lstm(raw_train, raw_holdout)
-    print(f"  => holdout MAPE={lstm_metrics['mape']:.4f}")
-    run_ids["lstm"] = _log_lstm_run(lstm_model, lstm_metrics, len(raw_train))
-    all_metrics["lstm"] = lstm_metrics
+    def finish(mtype: str, residuals: pd.DataFrame, params: dict) -> None:
+        intervals, cov = _calibrate(residuals, origins)
+        metrics = backtest_metrics(residuals)
+        metrics["interval_coverage_90"] = cov
+        candidates[mtype] = Candidate(mtype, residuals, metrics, intervals, params)
+        print(f"  => {mtype:<8} backtest MAPE={metrics['mape']:.4f}  WAPE={metrics['wape']:.4f}  "
+              f"90% interval coverage={cov:.1%}")
 
-    # ---- Register champion ----------------------------------------------
-    # In CI/CD (output_run_id provided), skip alias — promote.py decides.
-    # On initial manual run (no output_run_id), set alias immediately.
-    print("\n=== Registering best model ===")
-    best_run_id = register_best_model(run_ids, all_metrics, set_alias=(output_run_id is None))
+    if "xgboost" in cfg.models:
+        print("\n=== XGBoost ===")
+        model, info = train_xgboost(feat_train)
+        fc = GBMForecaster(model, fs, "xgboost")
+        finish("xgboost", backtest(lambda o: fc, raw, origins), info)
+        fitted["xgboost"] = (model, info)
 
-    if output_run_id:
-        p = Path(output_run_id)
+    if "lightgbm" in cfg.models:
+        print("\n=== LightGBM + Optuna ===")
+        model, info = train_lightgbm(feat_train, cfg.optuna_trials)
+        fc = GBMForecaster(model, fs, "lightgbm")
+        finish("lightgbm", backtest(lambda o: fc, raw, origins), info)
+        fitted["lightgbm"] = (model, info)
+
+    if "lstm" in cfg.models:
+        print("\n=== LSTM ===")
+        model = train_lstm(train, cfg.lstm_epochs)
+        fc = LSTMForecaster(model)
+        info = {"seq_len": SEQ_LEN, "hidden_size": 64, "num_layers": 2, "epochs": cfg.lstm_epochs}
+        finish("lstm", backtest(lambda o: fc, raw, origins), info)
+        fitted["lstm"] = (model, info)
+
+    if "prophet" in cfg.models:
+        print(f"\n=== Prophet (refit at each of {len(origins)} origins, parallel) ===")
+        hol = _prophet_holidays(raw)
+        cache: dict = {}
+
+        def prophet_at(origin):
+            cache["models"] = fit_prophet(raw[raw["date"] < origin], hol, cfg.n_jobs)
+            return ProphetForecaster(cache["models"])
+
+        finish("prophet", backtest(prophet_at, raw, origins), {"seasonality_mode": "multiplicative",
+                                                               "holidays": "retail_events"})
+        fitted["prophet"] = (None, {})
+
+    # Log every candidate (backtest model, no artifact needed except for comparison)
+    print("\n--- Backtest leaderboard ---")
+    for mtype, cand in sorted(candidates.items(), key=lambda kv: kv[1].metrics["mape"]):
+        cand.run_id = log_candidate(cand, raw_meta, tags={"stage": "backtest"})
+        print(f"  {mtype:<9} MAPE={cand.metrics['mape']:.4f}  WAPE={cand.metrics['wape']:.4f}  "
+              f"bias={cand.metrics['bias']:+.2f}  cov90={cand.metrics['interval_coverage_90']:.1%}")
+
+    best = min(candidates.values(), key=lambda c: c.metrics["mape"])
+    print(f"\nWinner: {best.model_type}. Refitting on all data up to {raw['date'].max().date()} ...")
+
+    model_obj, info = fitted[best.model_type]
+    if best.model_type == "xgboost":
+        final = refit_xgboost(feat_all, info)
+    elif best.model_type == "lightgbm":
+        final = refit_lightgbm(feat_all, info)
+    elif best.model_type == "lstm":
+        final = train_lstm(raw, cfg.lstm_epochs)
+    else:
+        final = fit_prophet(raw, _prophet_holidays(raw), cfg.n_jobs)
+
+    final_meta = {**raw_meta, "train_end": str(raw["date"].max().date())}
+    final_run = log_candidate(
+        best, final_meta, model_obj=final,
+        fs=fs if best.model_type in ("xgboost", "lightgbm") else None,
+        tags={"stage": "production_candidate", "backtest_run_id": best.run_id},
+        run_name=f"{best.model_type}_final_{datetime.now():%Y%m%d_%H%M%S}",
+    )
+    version, alias = register(final_run, best.model_type, best.metrics,
+                              final_meta["train_end"], force_champion)
+    print(f"Done in {time.time() - t_start:.0f}s")
+    return {"run_id": final_run, "version": version, "alias": alias,
+            "model_type": best.model_type, "metrics": best.metrics,
+            "leaderboard": {k: v.metrics for k, v in candidates.items()}}
+
+
+def main(argv: list[str] | None = None) -> dict:
+    import mlflow
+
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--fast", action="store_true", help="Quick run for CI / demo (GBMs, fewer trials)")
+    parser.add_argument("--models", help=f"Comma-separated subset of {ALL_MODELS}")
+    parser.add_argument("--sku-limit", type=int, help="Use only the first N SKUs (smoke tests)")
+    parser.add_argument("--optuna-trials", type=int)
+    parser.add_argument("--force-champion", action="store_true",
+                        help="Set the champion alias directly (skip champion/challenger)")
+    parser.add_argument("--output-run-id", metavar="FILE",
+                        help="Write the registered run ID to FILE (for CI pipelines)")
+    args = parser.parse_args(argv)
+
+    models = args.models.split(",") if args.models else None
+    cfg = TrainConfig.fast(models) if args.fast else TrainConfig(models=models or list(ALL_MODELS))
+    if args.sku_limit:
+        cfg.sku_limit = args.sku_limit
+    if args.optuna_trials:
+        cfg.optuna_trials = args.optuna_trials
+
+    mlflow.set_tracking_uri(os.getenv("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000"))
+    result = run_training(cfg, force_champion=args.force_champion)
+    if args.output_run_id:
+        p = Path(args.output_run_id)
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(best_run_id)
-        print(f"Best run ID written to {output_run_id}")
-
-    print("=" * 60)
-    return best_run_id
+        p.write_text(result["run_id"])
+    return result
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Train all models and register champion.")
-    parser.add_argument(
-        "--output-run-id",
-        metavar="FILE",
-        help="Write the winning MLflow run ID to this file (for CI/CD pipelines).",
-    )
-    args = parser.parse_args()
-    main(output_run_id=args.output_run_id)
+    main()
