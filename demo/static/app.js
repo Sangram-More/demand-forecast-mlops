@@ -87,6 +87,7 @@ async function render(st) {
   st = lastState;
   renderCards(st);
   renderGuide(st);
+  renderLoop(st);
   renderEvents(st);
   renderPromotions(st);
   renderPsi(st);
@@ -98,6 +99,36 @@ async function render(st) {
 function status(el, kind, text) {
   const icon = { good: "●", warn: "▲", crit: "■" }[kind];
   el.innerHTML = `<span class="status ${kind}"><span aria-hidden="true">${icon}</span>${text}</span>`;
+  const card = el.closest(".card");
+  if (card) card.dataset.state = kind;
+}
+
+function renderLoop(st) {
+  const last = st.checks[st.checks.length - 1] || {};
+  const f = st.retrain_flag || {};
+  const lastEvent = (st.events || [])[0] || {};
+  const state = { forecast: "ok", actuals: "ok", monitor: "ok", retrain: "", promote: "" };
+  $("lp-actuals").textContent = `week ending ${st.sim_date}`;
+  $("lp-monitor").textContent = last.live_mape != null ? `MAPE ${pct(last.live_mape)} · PSI ${num(last.max_psi)}` : "waiting for data";
+  $("lp-retrain").textContent = "when flagged";
+  $("lp-promote").textContent = st.champion ? `serving v${st.champion.version}` : "";
+  if (st.job.status === "running") {
+    state.retrain = "active";
+    $("lp-retrain").textContent = `training… ${st.job.elapsed}s`;
+  } else if (f.retrain_needed) {
+    state.monitor = "alert";
+    state.retrain = "next";
+    $("lp-monitor").textContent = `flag: ${(f.reasons || []).join(" + ")}`;
+    $("lp-retrain").textContent = "press Retrain";
+  } else if (st.challenger) {
+    state.retrain = "ok";
+    state.promote = "active";
+    $("lp-promote").textContent = `v${st.challenger.version} in shadow`;
+  } else if (lastEvent.kind === "decision") {
+    state.retrain = "ok";
+    state.promote = "ok";
+  }
+  document.querySelectorAll("#loop li").forEach((li) => { li.className = state[li.dataset.stage] || ""; });
 }
 
 function renderCards(st) {
@@ -262,6 +293,7 @@ function startPolling() {
       await render(st);
     } else {
       renderGuide(st);
+      renderLoop(st);
       $("busy").textContent = `Retraining… ${st.job.elapsed}s`;
     }
   }, 2000);

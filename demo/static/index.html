@@ -11,24 +11,38 @@
 </head>
 <body>
 <div class="viz-root">
-  <header class="top">
-    <div>
-      <h1>Demand Forecasting MLOps <span class="muted">· live sandbox</span></h1>
-      <p class="sub">60 SKU-store series · XGBoost / LightGBM / Prophet / LSTM compared by rolling-origin backtest · drift + live accuracy monitoring · champion/challenger with shadow deployment</p>
+  <header class="hero">
+    <div class="hero-main">
+      <div class="brand">
+        <svg class="logo" viewBox="0 0 40 40" aria-hidden="true">
+          <rect x="1" y="1" width="38" height="38" rx="10" fill="var(--accent)"/>
+          <path d="M8 27 L15 20 L21 24 L32 12" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M26 12 H32 V18" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <div>
+          <h1>Demand Forecasting MLOps</h1>
+          <p class="tagline">A forecasting system that watches itself: drift and accuracy monitoring, automatic retraining, and champion/challenger promotion with shadow deployment.</p>
+        </div>
+      </div>
+      <nav class="links" aria-label="Project links">
+        <a class="pill" href="/docs" target="_blank" rel="noopener">API docs</a>
+        <a class="pill" href="/model-info" target="_blank" rel="noopener">Model info</a>
+        <a class="pill" href="/metrics" target="_blank" rel="noopener">Metrics</a>
+        <a class="pill solid" id="repo-link" href="https://github.com/Sangram-More/demand-forecast-mlops" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
     </div>
-    <nav class="links">
-      <a href="/docs" target="_blank" rel="noopener">API docs</a>
-      <a href="/model-info" target="_blank" rel="noopener">/model-info</a>
-      <a href="/metrics" target="_blank" rel="noopener">/metrics</a>
-      <a id="repo-link" href="https://github.com/Sangram-More/demand-forecast-mlops" target="_blank" rel="noopener">GitHub</a>
-    </nav>
+    <ul class="chips" aria-label="Built with">
+      <li>LightGBM + Optuna</li><li>XGBoost</li><li>Prophet</li><li>PyTorch LSTM</li><li>MLflow registry</li>
+      <li>FastAPI</li><li>Prometheus</li><li>Docker</li><li>GitHub Actions</li>
+    </ul>
   </header>
 
   <div class="banner" role="note">
-    <strong>Simulated data, real pipeline.</strong>
-    Sales come from a seeded simulator and are replayed one week at a time. The models, monitoring,
-    retraining and promotion logic are the same production code that runs in the Docker stack.
-    This sandbox is shared by every visitor: use <em>Reset</em> to start over.
+    <span class="banner-icon" aria-hidden="true">🧪</span>
+    <div><strong>Simulated data, real pipeline.</strong>
+    Sales for 20 SKUs in 3 stores come from a seeded simulator and are replayed one week at a time. The
+    models, monitoring, retraining and promotion logic are the same production code that runs in the
+    Docker stack. The sandbox is shared by every visitor: use <em>Reset sandbox</em> to start over.</div>
   </div>
 
   <section class="cards" aria-label="Current status">
@@ -38,6 +52,16 @@
     <div class="card"><div class="label">Live MAPE (28 days)</div><div class="value" id="k-live">…</div><div class="hint" id="k-live-hint"></div></div>
     <div class="card"><div class="label">Input drift (max PSI)</div><div class="value" id="k-psi">…</div><div class="hint" id="k-psi-hint"></div></div>
     <div class="card"><div class="label">Retrain flag</div><div class="value" id="k-flag">…</div><div class="hint" id="k-flag-hint"></div></div>
+  </section>
+
+  <section class="loop" aria-label="The MLOps loop">
+    <ol id="loop">
+      <li data-stage="forecast"><span class="dot">1</span><div><b>Forecast</b><span class="sub" id="lp-forecast">60 series × 7 days</span></div></li>
+      <li data-stage="actuals"><span class="dot">2</span><div><b>Actuals arrive</b><span class="sub" id="lp-actuals"></span></div></li>
+      <li data-stage="monitor"><span class="dot">3</span><div><b>Monitor</b><span class="sub" id="lp-monitor"></span></div></li>
+      <li data-stage="retrain"><span class="dot">4</span><div><b>Retrain</b><span class="sub" id="lp-retrain">when flagged</span></div></li>
+      <li data-stage="promote"><span class="dot">5</span><div><b>Promote</b><span class="sub" id="lp-promote"></span></div></li>
+    </ol>
   </section>
 
   <section class="panel controls" aria-label="Scenario controls">
@@ -131,7 +155,10 @@
     </div>
   </section>
 
-  <footer class="foot">Built with FastAPI, MLflow, XGBoost, LightGBM, Optuna, Prophet and PyTorch. All data is synthetic.</footer>
+  <footer class="foot">
+    Built by <a href="https://github.com/Sangram-More" target="_blank" rel="noopener">Sangram More</a> ·
+    FastAPI, MLflow, LightGBM, XGBoost, Prophet, PyTorch and Chart.js · all data is synthetic
+  </footer>
 </div>
 </body>
 </html>
