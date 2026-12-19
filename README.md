@@ -1,37 +1,63 @@
-# Demand Forecasting MLOps Pipeline
+<div align="center">
 
+<img src="docs/images/logo.svg" width="72" alt="">
+
+# Demand Forecasting MLOps
+
+**A forecasting system that watches itself.**<br>
+7-day demand forecasts with calibrated intervals, drift and live-accuracy monitoring,
+automatic retraining, and champion/challenger promotion with shadow deployment.
+
+[![CI](https://github.com/Sangram-More/demand-forecast-mlops/actions/workflows/ci.yml/badge.svg)](https://github.com/Sangram-More/demand-forecast-mlops/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
+![LightGBM](https://img.shields.io/badge/LightGBM-Optuna-9ACD32)
 ![MLflow](https://img.shields.io/badge/MLflow-3.12-0194E2?logo=mlflow&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.136-009688?logo=fastapi&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
 ![Grafana](https://img.shields.io/badge/Grafana-12-F46800?logo=grafana&logoColor=white)
-![CI](https://github.com/Sangram-More/demand-forecast-mlops/actions/workflows/ci.yml/badge.svg)
 
-An end-to-end demand forecasting system that closes the whole MLOps loop. It forecasts 7-day demand
-for 60 SKU-store series with calibrated prediction intervals. It watches its own inputs and its own
-accuracy in production, and retrains when either goes wrong. A new model replaces the current one
-only after it proves better on data neither model has seen, or head to head in shadow mode on live
-traffic.
+**[▶ Live demo](#-live-demo)** · **[Results](#results)** · **[Architecture](#what-it-does)** ·
+**[Design decisions](#design-decisions-and-problems-found)** · **[Quick start](#quick-start)**
 
-> **The data is simulated.** A seeded simulator generates two years of daily retail sales with
-> weekly and yearly seasonality, real retail holidays, promotions, price changes and a regime shift.
-> Simulated data makes the full loop reproducible, including a drift event on demand. Everything
-> downstream of the data (features, training, serving, monitoring, retraining and promotion) is
-> written as production code and works unchanged on real sales data with the same columns.
+<img src="docs/images/demo.gif" width="860" alt="Demo: a demand shock hits store S02, the monitors raise the retrain flag, a challenger is trained, runs in shadow, gets promoted, and accuracy recovers">
 
-### ▶ Live demo
+<sub>The live sandbox replaying simulated weeks: shock → alarms → retrain → shadow → promotion → recovery.</sub>
 
-**Try the sandbox: _\<Render URL\>_** (free hosting; see [Deploying the live demo](#deploying-the-live-demo)).
+</div>
+
+## Highlights
+
+| | |
+|---|---|
+| 🏁 **Honest model selection** | 4 model families compared by an 8-origin rolling backtest through the same code the API serves. LightGBM wins at **9.1% MAPE**. |
+| 📏 **Calibrated uncertainty** | Split-conformal 90% intervals per horizon day, checked on held-out origins. |
+| 🔍 **Two monitors** | Input drift (PSI vs the same season last year, calibrated threshold) and live accuracy from forecasts joined with actuals. |
+| 🔁 **Closed loop** | A retrain flag triggers training; the challenger is promoted only if it wins on unseen weeks or in shadow on live traffic. |
+| 🧱 **Production plumbing** | MLflow registry with aliases, FastAPI with hot-swap, Prometheus + Grafana, Postgres + MinIO, one `docker compose up`. |
+| ✅ **Tested and automated** | 48 unit + integration tests, GitHub Actions CI, weekly retraining workflow, free hosted demo. |
+
+> **The data is simulated.** A seeded simulator generates two years of daily retail sales for 20 SKUs
+> in 3 stores, with weekly and yearly seasonality, real retail holidays, promotions, price changes and a
+> regime shift. That makes the whole loop reproducible, including a drift event on demand. Everything
+> downstream of the data is production code and works unchanged on real sales data with the same columns.
+
+## Contents
+
+[Live demo](#-live-demo) · [What it does](#what-it-does) · [Results](#results) ·
+[Design decisions](#design-decisions-and-problems-found) · [Quick start](#quick-start) ·
+[Deploying the demo](#deploying-the-live-demo) · [API](#api) · [Project structure](#project-structure) ·
+[Testing and CI](#testing-and-ci) · [Configuration](#configuration)
+
+## ▶ Live demo
+
+**Try it: _\<Render URL\>_** (free hosting; see [Deploying the live demo](#deploying-the-live-demo)).
 
 Replay simulated weeks, inject a demand shock into a store, watch the accuracy and drift alarms fire,
-retrain, and see whether the challenger earns promotion. The demo runs the same API and pipeline code
-as the Docker stack.
+retrain, and see whether the challenger earns promotion.
 
-| The shock: accuracy alarm in week 1, drift confirmed in week 3 | After retraining: promoted on unseen weeks, accuracy recovers |
+| The shock: the accuracy alarm fires first, drift follows | After retraining and promotion, accuracy recovers |
 |---|---|
 | ![Alert state](docs/images/demo_alert.png) | ![Recovery](docs/images/demo_recovery.png) |
-
----
 
 ## What it does
 
@@ -110,8 +136,14 @@ gradient-boosted models with good features win clearly. Full run time: about 7 m
   volume, which is what a planner cares about.
 - **Interval coverage** is measured on backtest origins that were *not* used to calibrate the intervals.
 
+<p align="center"><img src="docs/images/feature_importance.png" width="680" alt="Feature importance of the champion LightGBM"></p>
+
+The model leans on recent demand *relative to the series' own level*, the calendar, retail events and
+planned promotions. Because the target and lags are level-relative, one global model serves stores
+of very different size, and a store whose volume shifts does not break it.
+
 In the demo scenario (shock of ×1.8 on store S02), the monitor raised the accuracy alarm one week after
-the shock and confirmed input drift in week three. After retraining and promotion, live MAPE recovered
+the shock and confirmed input drift two to three weeks later. After retraining and promotion, live MAPE recovered
 from about 16% to 12% within three weeks, with no false alarms in the normal weeks before the shock.
 
 ## Design decisions and problems found

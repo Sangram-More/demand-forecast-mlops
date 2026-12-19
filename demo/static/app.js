@@ -87,6 +87,7 @@ async function render(st) {
   st = lastState;
   renderCards(st);
   renderGuide(st);
+  renderLoop(st);
   renderEvents(st);
   renderPromotions(st);
   renderPsi(st);
@@ -98,6 +99,36 @@ async function render(st) {
 function status(el, kind, text) {
   const icon = { good: "●", warn: "▲", crit: "■" }[kind];
   el.innerHTML = `<span class="status ${kind}"><span aria-hidden="true">${icon}</span>${text}</span>`;
+  const card = el.closest(".card");
+  if (card) card.dataset.state = kind;
+}
+
+function renderLoop(st) {
+  const last = st.checks[st.checks.length - 1] || {};
+  const f = st.retrain_flag || {};
+  const lastEvent = (st.events || [])[0] || {};
+  const state = { forecast: "ok", actuals: "ok", monitor: "ok", retrain: "", promote: "" };
+  $("lp-actuals").textContent = `week ending ${st.sim_date}`;
+  $("lp-monitor").textContent = last.live_mape != null ? `MAPE ${pct(last.live_mape)} · PSI ${num(last.max_psi)}` : "waiting for data";
+  $("lp-retrain").textContent = "when flagged";
+  $("lp-promote").textContent = st.champion ? `serving v${st.champion.version}` : "";
+  if (st.job.status === "running") {
+    state.retrain = "active";
+    $("lp-retrain").textContent = `training… ${st.job.elapsed}s`;
+  } else if (f.retrain_needed) {
+    state.monitor = "alert";
+    state.retrain = "next";
+    $("lp-monitor").textContent = `flag: ${(f.reasons || []).join(" + ")}`;
+    $("lp-retrain").textContent = "press Retrain";
+  } else if (st.challenger) {
+    state.retrain = "ok";
+    state.promote = "active";
+    $("lp-promote").textContent = `v${st.challenger.version} in shadow`;
+  } else if (lastEvent.kind === "decision") {
+    state.retrain = "ok";
+    state.promote = "ok";
+  }
+  document.querySelectorAll("#loop li").forEach((li) => { li.className = state[li.dataset.stage] || ""; });
 }
 
 function renderCards(st) {
@@ -262,13 +293,45 @@ function startPolling() {
       await render(st);
     } else {
       renderGuide(st);
+      renderLoop(st);
       $("busy").textContent = `Retraining… ${st.job.elapsed}s`;
     }
   }, 2000);
 }
 
+/* ── Theme ──────────────────────────────────────────────────────────────── */
+const isDark = () => {
+  const t = document.documentElement.dataset.theme;
+  return t ? t === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
+};
+
+function updateThemeButton() {
+  // The button names the theme you switch *to*.
+  $("theme-toggle").textContent = isDark() ? "☀️ Light" : "🌙 Dark";
+  $("theme-toggle").setAttribute("aria-label", isDark() ? "Switch to light mode" : "Switch to dark mode");
+}
+
+function rethemeCharts() {
+  // Chart colors are read from CSS variables, so rebuild the charts in the new palette.
+  Object.keys(charts).forEach((k) => { charts[k].destroy(); delete charts[k]; });
+  if (lastState) render(lastState).catch(() => {});
+}
+
+function toggleTheme() {
+  const next = isDark() ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem("theme", next); } catch (e) { /* private mode */ }
+  updateThemeButton();
+  rethemeCharts();
+}
+
 /* ── Wire up ────────────────────────────────────────────────────────────── */
 function init() {
+  updateThemeButton();
+  $("theme-toggle").onclick = toggleTheme;
+  window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+    if (!document.documentElement.dataset.theme) { updateThemeButton(); rethemeCharts(); }
+  });
   for (let i = 1; i <= 20; i++) {
     const v = `SKU_${String(i).padStart(3, "0")}`;
     $("sel-sku").insertAdjacentHTML("beforeend", `<option>${v}</option>`);

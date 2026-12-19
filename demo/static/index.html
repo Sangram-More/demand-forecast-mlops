@@ -5,31 +5,71 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Demand Forecasting MLOps · Live Sandbox</title>
   <meta name="description" content="Interactive demo of a demand forecasting MLOps pipeline: drift detection, live accuracy monitoring, retraining and champion/challenger promotion on replayed simulated data.">
+  <script>
+    // Apply the saved theme before first paint (no flash). Default: follow the OS setting.
+    try { const t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
+  </script>
   <link rel="stylesheet" href="style.css">
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
 <div class="viz-root">
-  <header class="top">
-    <div>
-      <h1>Demand Forecasting MLOps <span class="muted">· live sandbox</span></h1>
-      <p class="sub">60 SKU-store series · XGBoost / LightGBM / Prophet / LSTM compared by rolling-origin backtest · drift + live accuracy monitoring · champion/challenger with shadow deployment</p>
+  <header class="hero">
+    <div class="hero-main">
+      <div class="brand">
+        <svg class="logo" viewBox="0 0 40 40" aria-hidden="true">
+          <rect x="1" y="1" width="38" height="38" rx="10" fill="var(--accent)"/>
+          <path d="M8 27 L15 20 L21 24 L32 12" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M26 12 H32 V18" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <div>
+          <h1>Demand Forecasting MLOps</h1>
+          <p class="tagline">A forecasting system that watches itself: drift and accuracy monitoring, automatic retraining, and champion/challenger promotion with shadow deployment.</p>
+        </div>
+      </div>
+      <nav class="links" aria-label="Project links">
+        <a class="pill" href="/docs" target="_blank" rel="noopener">API docs</a>
+        <a class="pill" href="/model-info" target="_blank" rel="noopener">Model info</a>
+        <a class="pill" href="/metrics" target="_blank" rel="noopener">Metrics</a>
+        <button type="button" class="pill theme-toggle" id="theme-toggle" aria-label="Switch color theme">🌙 Dark</button>
+        <a class="pill solid" id="repo-link" href="https://github.com/Sangram-More/demand-forecast-mlops" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
     </div>
-    <nav class="links">
-      <a href="/docs" target="_blank" rel="noopener">API docs</a>
-      <a href="/model-info" target="_blank" rel="noopener">/model-info</a>
-      <a href="/metrics" target="_blank" rel="noopener">/metrics</a>
-      <a id="repo-link" href="https://github.com/Sangram-More/demand-forecast-mlops" target="_blank" rel="noopener">GitHub</a>
-    </nav>
+    <ul class="chips" aria-label="Built with">
+      <li>LightGBM + Optuna</li><li>XGBoost</li><li>Prophet</li><li>PyTorch LSTM</li><li>MLflow registry</li>
+      <li>FastAPI</li><li>Prometheus</li><li>Docker</li><li>GitHub Actions</li>
+    </ul>
   </header>
 
-  <div class="banner" role="note">
-    <strong>Simulated data, real pipeline.</strong>
+  <section class="panel about" aria-labelledby="about-title">
+    <h2 id="about-title">About this project</h2>
+    <div class="about-grid">
+      <div>
+        <h3>🎯 The problem</h3>
+        <p>Retailers need to know how much of each product every store will sell next week. A forecast
+        model that was accurate at launch quietly degrades when demand changes (a competitor closes,
+        prices move, a season shifts), and usually nobody notices until shelves are empty or overstocked.</p>
+      </div>
+      <div>
+        <h3>⚙️ What this system does</h3>
+        <p>It forecasts 7 days of demand for 20 products in 3 stores, with a 90% uncertainty band. It then
+        <b>watches itself</b>: it compares forecasts with the sales that actually happened, checks whether
+        incoming data still looks like what it learned from, retrains when either goes wrong, and only
+        replaces the live model when the new one proves better.</p>
+      </div>
+      <div>
+        <h3>🕹️ How to explore it</h3>
+        <p>Replay time week by week, inject a sudden change in a store's demand, and watch the alarms,
+        the retraining and the promotion decision happen below. The five-step strip under the status
+        cards shows where the loop is right now.</p>
+      </div>
+    </div>
+    <p class="about-note"><span aria-hidden="true">🧪</span> <strong>Simulated data, real pipeline.</strong>
     Sales come from a seeded simulator and are replayed one week at a time. The models, monitoring,
-    retraining and promotion logic are the same production code that runs in the Docker stack.
-    This sandbox is shared by every visitor: use <em>Reset</em> to start over.
-  </div>
+    retraining and promotion logic are the same production code that runs in the Docker stack. The
+    sandbox is shared by every visitor: use <em>Reset sandbox</em> to start over.</p>
+  </section>
 
   <section class="cards" aria-label="Current status">
     <div class="card"><div class="label">Simulated today</div><div class="value" id="k-date">…</div><div class="hint" id="k-weeks"></div></div>
@@ -38,6 +78,16 @@
     <div class="card"><div class="label">Live MAPE (28 days)</div><div class="value" id="k-live">…</div><div class="hint" id="k-live-hint"></div></div>
     <div class="card"><div class="label">Input drift (max PSI)</div><div class="value" id="k-psi">…</div><div class="hint" id="k-psi-hint"></div></div>
     <div class="card"><div class="label">Retrain flag</div><div class="value" id="k-flag">…</div><div class="hint" id="k-flag-hint"></div></div>
+  </section>
+
+  <section class="loop" aria-label="The MLOps loop">
+    <ol id="loop">
+      <li data-stage="forecast"><span class="dot">1</span><div><b>Forecast</b><span class="sub" id="lp-forecast">60 series × 7 days</span></div></li>
+      <li data-stage="actuals"><span class="dot">2</span><div><b>Actuals arrive</b><span class="sub" id="lp-actuals"></span></div></li>
+      <li data-stage="monitor"><span class="dot">3</span><div><b>Monitor</b><span class="sub" id="lp-monitor"></span></div></li>
+      <li data-stage="retrain"><span class="dot">4</span><div><b>Retrain</b><span class="sub" id="lp-retrain">when flagged</span></div></li>
+      <li data-stage="promote"><span class="dot">5</span><div><b>Promote</b><span class="sub" id="lp-promote"></span></div></li>
+    </ol>
   </section>
 
   <section class="panel controls" aria-label="Scenario controls">
@@ -131,7 +181,10 @@
     </div>
   </section>
 
-  <footer class="foot">Built with FastAPI, MLflow, XGBoost, LightGBM, Optuna, Prophet and PyTorch. All data is synthetic.</footer>
+  <footer class="foot">
+    Built by <a href="https://github.com/Sangram-More" target="_blank" rel="noopener">Sangram More</a> ·
+    FastAPI, MLflow, LightGBM, XGBoost, Prophet, PyTorch and Chart.js · all data is synthetic
+  </footer>
 </div>
 </body>
 </html>
