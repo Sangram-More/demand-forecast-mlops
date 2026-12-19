@@ -42,13 +42,34 @@
     </ul>
   </header>
 
-  <div class="banner" role="note">
-    <span class="banner-icon" aria-hidden="true">🧪</span>
-    <div><strong>Simulated data, real pipeline.</strong>
-    Sales for 20 SKUs in 3 stores come from a seeded simulator and are replayed one week at a time. The
-    models, monitoring, retraining and promotion logic are the same production code that runs in the
-    Docker stack. The sandbox is shared by every visitor: use <em>Reset sandbox</em> to start over.</div>
-  </div>
+  <section class="panel about" aria-labelledby="about-title">
+    <h2 id="about-title">About this project</h2>
+    <div class="about-grid">
+      <div>
+        <h3>🎯 The problem</h3>
+        <p>Retailers need to know how much of each product every store will sell next week. A forecast
+        model that was accurate at launch quietly degrades when demand changes (a competitor closes,
+        prices move, a season shifts), and usually nobody notices until shelves are empty or overstocked.</p>
+      </div>
+      <div>
+        <h3>⚙️ What this system does</h3>
+        <p>It forecasts 7 days of demand for 20 products in 3 stores, with a 90% uncertainty band. It then
+        <b>watches itself</b>: it compares forecasts with the sales that actually happened, checks whether
+        incoming data still looks like what it learned from, retrains when either goes wrong, and only
+        replaces the live model when the new one proves better.</p>
+      </div>
+      <div>
+        <h3>🕹️ How to explore it</h3>
+        <p>Replay time week by week, inject a sudden change in a store's demand, and watch the alarms,
+        the retraining and the promotion decision happen below. The five-step strip under the status
+        cards shows where the loop is right now.</p>
+      </div>
+    </div>
+    <p class="about-note"><span aria-hidden="true">🧪</span> <strong>Simulated data, real pipeline.</strong>
+    Sales come from a seeded simulator and are replayed one week at a time. The models, monitoring,
+    retraining and promotion logic are the same production code that runs in the Docker stack. The
+    sandbox is shared by every visitor: use <em>Reset sandbox</em> to start over.</p>
+  </section>
 
   <section class="cards" aria-label="Current status">
     <div class="card"><div class="label">Simulated today</div><div class="value" id="k-date">…</div><div class="hint" id="k-weeks"></div></div>

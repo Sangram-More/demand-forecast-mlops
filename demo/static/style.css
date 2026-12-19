@@ -248,3 +248,14 @@ th { color: var(--text-secondary); font-weight: 500; position: sticky; top: 0; b
 }
 
 .theme-toggle { cursor: pointer; font: inherit; font-size: 13px; }
+
+.about h2 { font-size: 17px; margin-bottom: 10px; }
+.about-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+.about h3 { font-size: 14px; margin: 0 0 4px; }
+.about p { margin: 0; color: var(--text-secondary); line-height: 1.55; }
+.about p b { color: var(--text-primary); }
+.about .about-note {
+  margin-top: 14px; padding: 9px 12px; border-radius: 8px; border-left: 4px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent); color: var(--text-primary);
+}
+@media (max-width: 900px) { .about-grid { grid-template-columns: 1fr; } }
