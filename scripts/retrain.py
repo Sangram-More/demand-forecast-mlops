@@ -29,6 +29,7 @@ def main(argv=None) -> dict:
     p.add_argument("--force", action="store_true", help="Retrain even without a retrain flag")
     p.add_argument("--fast", action="store_true", help="Gradient-boosting models only, few trials")
     p.add_argument("--models", help="Comma-separated model subset")
+    p.add_argument("--optuna-trials", type=int, help="Override the number of Optuna trials")
     a = p.parse_args(argv)
 
     import mlflow
@@ -45,7 +46,8 @@ def main(argv=None) -> dict:
         return {"decision": "skipped"}
     print(f"Retraining (reason: {', '.join(flag.get('reasons', [])) or 'forced'})")
 
-    train_args = (["--fast"] if a.fast else []) + (["--models", a.models] if a.models else [])
+    train_args = ((["--fast"] if a.fast else []) + (["--models", a.models] if a.models else [])
+                  + (["--optuna-trials", str(a.optuna_trials)] if a.optuna_trials else []))
     result = train.main(train_args)
     decision = (promote.main(["--challenger-version", result["version"]])
                 if result["alias"] == "challenger" else {"decision": "promote", "reason": "first_model"})

@@ -21,7 +21,7 @@ traffic.
 
 ### ▶ Live demo
 
-**Try the sandbox: _\<Hugging Face Space URL\>_** (free hosting; see [Deploying the demo](#deploying-the-live-demo)).
+**Try the sandbox: _\<Render URL\>_** (free hosting; see [Deploying the live demo](#deploying-the-live-demo)).
 
 Replay simulated weeks, inject a demand shock into a store, watch the accuracy and drift alarms fire,
 retrain, and see whether the challenger earns promotion. The demo runs the same API and pipeline code
@@ -181,18 +181,21 @@ uvicorn demo.app:app --port 7860             # open http://localhost:7860
 
 ## Deploying the live demo
 
-The demo is a single Docker container (`demo/Dockerfile`) that fits the free CPU tier of
-[Hugging Face Spaces](https://huggingface.co/docs/hub/spaces-sdks-docker). It bakes the starting state
-into the image at build time, so it starts in seconds and **Reset** always returns to the same state.
+The demo is a single Docker container (`demo/Dockerfile`). It bakes the starting state into the image at
+build time, so it starts in seconds and **Reset** always returns to the same state. It listens on `$PORT`
+if the host sets one, otherwise on 7860, and stays under 512 MB of memory.
 
-1. Create a Hugging Face access token with write permission.
-2. In the GitHub repository, add the secret `HF_TOKEN` and the variable `HF_SPACE`
-   (for example `your-hf-username/demand-forecasting-mlops`).
-3. Run the **Deploy demo to Hugging Face Spaces** workflow, or push to `main`.
+**Render (free):** in the Render dashboard choose *New → Blueprint* and pick this repository.
+[`render.yaml`](render.yaml) sets everything: Docker runtime, `demo/Dockerfile`, free plan, health
+check, auto-deploy on every push to `main`. Free instances have 0.1 CPU, so the blueprint retrains a
+single challenger model (`DEMO_RETRAIN_ARGS=--models xgboost`) and a retrain takes a few minutes. They
+also sleep after 15 minutes without visitors; the next visit wakes the demo in about a minute, back at
+its starting state.
 
-The workflow creates the Space if needed and uploads the code, with `demo/Dockerfile` as the Space's
-Dockerfile and `demo/README.space.md` as its card. Free Spaces sleep after a period without visitors
-and wake on the next visit.
+**Hugging Face Spaces (alternative):** add the secret `HF_TOKEN` and the variable `HF_SPACE`
+(`your-hf-username/demand-forecasting-mlops`) to the GitHub repository and run the
+*Deploy demo to Hugging Face Spaces* workflow. It uploads the code with `demo/Dockerfile` as the
+Space's Dockerfile and `demo/README.space.md` as its card.
 
 ## API
 
@@ -227,6 +230,7 @@ dashboards/     Grafana dashboard and provisioning
 docker/         MLflow server image
 tests/          unit tests, an end-to-end integration test, a Locust load test
 .github/        CI (lint, tests, image builds), weekly retraining, demo deployment
+render.yaml     Render blueprint for the free live demo
 ```
 
 ## Testing and CI

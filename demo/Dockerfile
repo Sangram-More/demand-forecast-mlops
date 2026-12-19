@@ -1,6 +1,6 @@
 # Live demo image: the production API + a simulation sandbox + web UI, on one port.
 # Built from the repository root:  docker build -f demo/Dockerfile -t demand-forecast-demo .
-# Hugging Face Docker Spaces use this file as the Space's Dockerfile (see demo/README.space.md).
+# Deploys as-is to Render (render.yaml) or a Hugging Face Docker Space (demo/README.space.md).
 FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -33,5 +33,6 @@ USER user
 # champion with the real pipeline, replay a few weeks, snapshot for Reset.
 RUN python demo/build_state.py
 
+# Listen on $PORT when the host sets one (Render does), else 7860.
 EXPOSE 7860
-CMD ["uvicorn", "demo.app:app", "--host", "0.0.0.0", "--port", "7860"]
+CMD ["sh", "-c", "exec uvicorn demo.app:app --host 0.0.0.0 --port ${PORT:-7860}"]

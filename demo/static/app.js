@@ -142,7 +142,7 @@ function renderCards(st) {
 function renderGuide(st) {
   const f = st.retrain_flag || {};
   let msg;
-  if (st.job.status === "running") msg = `⏳ Retraining… ${st.job.elapsed}s. Backtesting XGBoost and LightGBM on the latest weeks.`;
+  if (st.job.status === "running") msg = `⏳ Retraining… ${st.job.elapsed}s. Backtesting ${st.retrain_models} on the latest weeks. On a small free server this takes a few minutes.`;
   else if (f.retrain_needed) msg = `🚨 The monitor raised the retrain flag (${(f.reasons || []).join(" + ")}). Press <b>Retrain</b> to train a challenger and run champion/challenger.`;
   else if (st.pending_shock) msg = `📦 Shock scheduled: ${st.pending_shock.store} ×${st.pending_shock.multiplier}. <b>Advance</b> to see it arrive. The accuracy alarm usually fires first; drift is confirmed a week or two later.`;
   else if (st.challenger) msg = `👥 Challenger v${st.challenger.version} runs in shadow on every request. <b>Advance</b> a week to collect live evidence, then <b>Re-evaluate challenger</b>.`;

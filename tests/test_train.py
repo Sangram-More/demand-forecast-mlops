@@ -5,7 +5,8 @@ import pandas as pd
 import pytest
 
 from src.forecasting import Forecaster
-from src.train import DemandLSTM, _build_sequences, backtest, backtest_metrics, evaluate, holdout_origins
+from src.lstm_model import DemandLSTM
+from src.train import _build_sequences, backtest, backtest_metrics, evaluate, holdout_origins
 
 
 def test_evaluate_known_values():

@@ -4,8 +4,9 @@ can unpickle MLflow PyTorch models without importing the training pipeline."""
 import torch
 import torch.nn as nn
 
+from src.features import MIN_LAG as HORIZON  # noqa: E402
+
 SEQ_LEN = 28
-HORIZON = 7
 
 
 class DemandLSTM(nn.Module):

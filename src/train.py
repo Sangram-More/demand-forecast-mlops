@@ -53,6 +53,7 @@ from src.features import (  # noqa: E402
     from_target,
     to_target,
 )
+from src.features import MIN_LAG as HORIZON  # noqa: E402  (direct 7-day horizon)
 from src.forecasting import (  # noqa: E402
     KEYS,
     ConformalIntervals,
@@ -62,7 +63,9 @@ from src.forecasting import (  # noqa: E402
     ProphetBundle,
     ProphetForecaster,
 )
-from src.lstm_model import HORIZON, SEQ_LEN, DemandLSTM  # noqa: E402
+
+SEQ_LEN = 28  # LSTM input window (days). torch is imported only when the LSTM trains,
+              # which keeps the fast GBM path within small-instance memory limits.
 
 for _name in ("mlflow", "prophet", "cmdstanpy", "optuna", "lightgbm"):
     logging.getLogger(_name).setLevel(logging.ERROR)
@@ -76,7 +79,7 @@ HOLDOUT_WEEKS = 8
 INTERVAL_COVERAGE = 0.9
 ALL_MODELS = ["prophet", "xgboost", "lightgbm", "lstm"]
 
-__all__ = ["DemandLSTM", "evaluate", "_build_sequences", "main"]
+__all__ = ["evaluate", "_build_sequences", "main"]
 
 
 @dataclass
@@ -318,10 +321,12 @@ def _build_sequences(demand_df: pd.DataFrame, seq_len: int, horizon: int):
     return np.array(seqs, dtype=np.float32), np.array(targets, dtype=np.float32)
 
 
-def train_lstm(train: pd.DataFrame, epochs: int, batch_size: int = 256) -> DemandLSTM:
+def train_lstm(train: pd.DataFrame, epochs: int, batch_size: int = 256):
     import torch
     import torch.nn as nn
     from torch.utils.data import DataLoader, TensorDataset
+
+    from src.lstm_model import DemandLSTM
 
     torch.manual_seed(42)
     seqs, targets = _build_sequences(train, SEQ_LEN, HORIZON)

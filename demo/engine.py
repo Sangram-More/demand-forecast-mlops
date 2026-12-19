@@ -18,6 +18,7 @@ Every number in the UI comes from the same modules the Docker stack runs.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import threading
 import time
@@ -168,15 +169,24 @@ class DemoEngine:
             if self.job.status == "running":
                 raise RuntimeError("Retraining is already running")
             self.job = Job(name="retrain", status="running", started=time.time(),
-                           message="Training XGBoost + LightGBM with rolling-origin backtests ...")
-        self.event("retrain", "Retraining started (XGBoost and LightGBM, Optuna tuning, 4-week backtest).")
+                           message="Training challengers with rolling-origin backtests ...")
+        self.event("retrain", f"Retraining started ({self.retrain_models()}, 4-week rolling-origin backtest).")
         threading.Thread(target=self._retrain, daemon=True).start()
+
+    @staticmethod
+    def retrain_models() -> str:
+        extra = os.getenv("DEMO_RETRAIN_ARGS", "").split()
+        names = {"xgboost": "XGBoost", "lightgbm": "LightGBM with Optuna", "prophet": "Prophet", "lstm": "LSTM"}
+        models = extra[extra.index("--models") + 1].split(",") if "--models" in extra else ["xgboost", "lightgbm"]
+        return " and ".join(names.get(m, m) for m in models)
 
     def _retrain(self) -> None:
         try:
             from scripts.retrain import main as retrain_main
 
-            decision = retrain_main(["--force", "--fast"])
+            # DEMO_RETRAIN_ARGS lets small hosts (e.g. 0.1 CPU free tiers) train less.
+            extra = os.getenv("DEMO_RETRAIN_ARGS", "").split()
+            decision = retrain_main(["--force", "--fast", *extra])
             self.state.refresh_models(force=True)
             self.job.result = {k: decision.get(k) for k in
                                ("decision", "reason", "old_mape", "new_mape", "relative_improvement",
@@ -259,6 +269,7 @@ class DemoEngine:
             "challenger": summarize(self.state.challenger).model_dump() if self.state.challenger else None,
             "retrain_flag": flag,
             "pending_shock": self.pending_shock,
+            "retrain_models": self.retrain_models(),
             "job": {"name": self.job.name, "status": self.job.status, "message": self.job.message,
                     "elapsed": round(time.time() - self.job.started) if self.job.started else 0,
                     "result": self.job.result},
