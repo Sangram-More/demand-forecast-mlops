@@ -2,315 +2,262 @@
 
 ![Python](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
 ![MLflow](https://img.shields.io/badge/MLflow-3.12-0194E2?logo=mlflow&logoColor=white)
-![FastAPI](https://img.shields.io/badge/FastAPI-0.104-009688?logo=fastapi&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.136-009688?logo=fastapi&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
-![Grafana](https://img.shields.io/badge/Grafana-10.2-F46800?logo=grafana&logoColor=white)
-![License](https://img.shields.io/badge/License-MIT-green)
+![Grafana](https://img.shields.io/badge/Grafana-12-F46800?logo=grafana&logoColor=white)
+![CI](https://github.com/Sangram-More/demand-forecast-mlops/actions/workflows/ci.yml/badge.svg)
 
-A production-grade demand forecasting system with **automated drift detection**, **champion/challenger model promotion**, and a **live Grafana dashboard** — all running from a single `docker compose up`.
+An end-to-end demand forecasting system that closes the whole MLOps loop. It forecasts 7-day demand
+for 60 SKU-store series with calibrated prediction intervals. It watches its own inputs and its own
+accuracy in production, and retrains when either goes wrong. A new model replaces the current one
+only after it proves better on data neither model has seen, or head to head in shadow mode on live
+traffic.
 
-The system closes the MLOps loop end-to-end: when input distribution shifts, the drift detector triggers retraining, the best model is promoted to production, and the API hot-swaps it without restarting.
+> **The data is simulated.** A seeded simulator generates two years of daily retail sales with
+> weekly and yearly seasonality, real retail holidays, promotions, price changes and a regime shift.
+> Simulated data makes the full loop reproducible, including a drift event on demand. Everything
+> downstream of the data (features, training, serving, monitoring, retraining and promotion) is
+> written as production code and works unchanged on real sales data with the same columns.
+
+### ▶ Live demo
+
+**Try the sandbox: _\<Hugging Face Space URL\>_** (free hosting; see [Deploying the demo](#deploying-the-live-demo)).
+
+Replay simulated weeks, inject a demand shock into a store, watch the accuracy and drift alarms fire,
+retrain, and see whether the challenger earns promotion. The demo runs the same API and pipeline code
+as the Docker stack.
+
+| The shock: accuracy alarm in week 1, drift confirmed in week 3 | After retraining: promoted on unseen weeks, accuracy recovers |
+|---|---|
+| ![Alert state](docs/images/demo_alert.png) | ![Recovery](docs/images/demo_recovery.png) |
 
 ---
 
-## Architecture
+## What it does
 
 ```mermaid
 flowchart LR
-    subgraph data["Data Layer"]
-        direction TB
-        SIM["simulate_data.py\n730d · 20 SKUs · 3 stores"] --> DVC["DVC\ndata versioning"]
+    subgraph data["Data"]
+        SIM["Simulator<br/>20 SKUs × 3 stores<br/>holidays · promos · shocks"] --> DVC["DVC"]
     end
 
-    subgraph training["Training and Registry"]
-        direction TB
-        FEAT["FeatureStore\nlag · rolling · calendar"] --> TRAIN["train.py\nProphet · XGBoost · LSTM"]
-        TRAIN --> PROMOTE["promote.py\nchampion / challenger"]
-        PROMOTE --> MLFLOW["MLflow Registry\nchampion alias"]
+    subgraph train["Training"]
+        FS["FeatureStore<br/>direct 7-day lags<br/>level-relative features"] --> BT["Rolling-origin backtest<br/>XGBoost · LightGBM+Optuna<br/>Prophet · LSTM"]
+        BT --> CP["Split-conformal<br/>90% intervals"]
     end
 
-    subgraph serving["Serving :8000"]
-        direction TB
-        API["FastAPI\n/predict · /batch · /health"] --> PREDLOG[("prediction_log.db")]
+    subgraph registry["MLflow registry"]
+        CH["@champion"]
+        CL["@challenger"]
     end
 
-    subgraph monitoring["Monitoring"]
-        direction TB
-        DRIFT["drift_detector.py\nEvidently · PSI"] --> PROM["Prometheus :9090"]
-        PROM --> GRAF["Grafana :3000"]
-        DRIFT -->|"PSI > 0.25"| FLAG["retrain_flag.json"]
+    subgraph serve["FastAPI"]
+        API["/predict · /batch"] --> LOG[("prediction log<br/>forecasts + features")]
+        SH["shadow forecasts<br/>from challenger"] --> LOG
     end
 
-    data --> training
-    MLFLOW --> API
-    PREDLOG --> DRIFT
-    FLAG -.->|"auto-retrain"| TRAIN
+    subgraph mon["Monitor"]
+        DR["Drift<br/>PSI vs same season last year<br/>calibrated threshold"]
+        PF["Live accuracy<br/>forecasts joined with actuals"]
+        DR --> FLAG["retrain flag"]
+        PF --> FLAG
+        DR --> PROM["Prometheus → Grafana"]
+        PF --> PROM
+    end
+
+    DVC --> FS
+    CP --> CL
+    CH --> API
+    CL --> SH
+    LOG --> DR
+    LOG --> PF
+    DVC --> PF
+    FLAG -. retrain .-> BT
+    CL -. "beats champion on unseen weeks<br/>or in shadow" .-> CH
 ```
 
----
+1. **Train.** Every candidate model is scored by a rolling-origin backtest: weekly forecast origins over
+   the last 8 weeks, each forecast made only from data before its origin. The backtest goes through the
+   same `Forecaster` classes the API serves, so offline and online numbers measure the same thing.
+2. **Register.** The winner is refit on all data, logged to MLflow with its backtest residuals,
+   conformal intervals and feature-store state, and registered as `@challenger` (or `@champion` if
+   there is none).
+3. **Serve.** FastAPI serves `@champion`, hot-swaps it when the alias moves, and runs `@challenger` in
+   shadow mode on the same requests. Every forecast and its input features are logged.
+4. **Monitor.** A sidecar compares recent inference features with the same season last year (PSI), and
+   joins logged forecasts with actual sales as they arrive to measure live accuracy per store.
+5. **Retrain and promote.** A retrain flag triggers training. The challenger replaces the champion only
+   if it is at least 2% better on backtest weeks *after* the champion's training cut-off (out of sample
+   for both), or on at least 300 live shadow forecasts. Every decision goes to an audit log.
 
-## How Data is Simulated
+## Results
 
-The pipeline uses **fully synthetic demand data** so the entire MLOps loop — including a real drift event — can be demonstrated without any proprietary dataset.
+Full training run on the 730-day dataset (8 weekly origins, 7-day horizon, 60 series):
 
-`src/simulate_data.py` generates 730 days (2 years) of daily SKU-level sales for **20 products across 3 stores (S01, S02, S03)** — 43,800 rows total.
+| Model | MAPE | WAPE | Bias (units/day) | 90% interval coverage |
+|---|---|---|---|---|
+| **LightGBM + Optuna** (champion) | **9.1%** | **9.7%** | −2.5 | 86% |
+| XGBoost | 9.3% | 9.9% | +3.0 | 87% |
+| Prophet (per series, refit at each origin) | 14.4% | 14.9% | +13.2 | 96% |
+| LSTM (global, 28-day window) | 23.8% | 28.7% | −141.8 | 86% |
 
-### Demand generation
+The holdout covers Thanksgiving to New Year, the hardest weeks of the year. Interval coverage there is
+slightly under the 90% target for the GBMs; the conformal calibration is per horizon day, not per
+season. The LSTM is included as a deep-learning baseline and is not tuned; on 60 short series the
+gradient-boosted models with good features win clearly. Full run time: about 7 minutes on a laptop CPU.
 
-Each SKU+store pair gets its own reproducible seed, then demand is built up in layers:
+- **MAPE** is the mean absolute percentage error over all forecast days; **WAPE** weights errors by
+  volume, which is what a planner cares about.
+- **Interval coverage** is measured on backtest origins that were *not* used to calibrate the intervals.
 
-| Layer | Detail |
+In the demo scenario (shock of ×1.8 on store S02), the monitor raised the accuracy alarm one week after
+the shock and confirmed input drift in week three. After retraining and promotion, live MAPE recovered
+from about 16% to 12% within three weeks, with no false alarms in the normal weeks before the shock.
+
+## Design decisions and problems found
+
+These came out of measuring the first version of the pipeline, not from a checklist.
+
+| Problem | What I changed |
 |---|---|
-| **Base demand** | Mean-reverting random walk (Ornstein-Uhlenbeck) in the range 50–500 units/day per SKU |
-| **Weekly seasonality** | Weekends receive a random +20–40% multiplier (sinusoidal pattern, mean +30%) |
-| **Annual seasonality** | December +80% peak; June/July/August −20% summer trough |
-| **Holiday spikes** | Demand multipliers on 8 fixed dates: New Year's, Valentine's Day, Independence Day, Labor Day, Halloween, Thanksgiving, Christmas, New Year's Eve |
-| **Price signal** | Per-SKU base price in the $5–$50 range with small random noise |
-| **Promotions** | Random promotion flag (~10% of days) with a configurable demand lift |
+| Models were compared on a single split, and the API used different code than training. | One `Forecaster` interface used by backtest, API and promotion; rolling-origin backtest with weekly origins. |
+| The global GBM memorised store/month levels and under-forecast S01 after its level shift by ~30% in January. | A scale-free target, `log1p(y) − log1p(rolling 28-day mean)`, plus level-relative features. Backtest MAPE went from 13.6% to 10.1% and WAPE from 20% to 10.7%. |
+| Lags shorter than the horizon leaked future values into multi-day forecasts. | Direct 7-day horizon: every lag is at least 7 days and rolling stats use the shifted series. |
+| Prediction intervals were ±1.96σ guesses. | Split-conformal intervals on log residuals, calibrated per horizon day and checked on held-out origins. |
+| Drift on raw lags fired on every seasonal swing; PSI on price/promo flagged planned defaults. | PSI on level-relative lags only, against the same season one year earlier, with a threshold calibrated as the 95th percentile of historical PSI (floor 0.75). A store must be above threshold in two consecutive weeks. |
+| Drift says inputs changed, not that forecasts got worse. | Live accuracy: logged forecasts are joined with actuals; a store whose MAPE exceeds 1.5× the backtest raises the flag. |
+| A freshly retrained champion was flagged again by the same drift episode. | A drift episode that started before the champion's training cut-off is reported but does not trigger another retrain. Live accuracy is judged only on forecasts of the current champion. |
+| Promotion compared metrics from different periods. | Paired comparison on origins after the champion's `train_end`, with shadow-mode evidence as a fallback. |
+| Python's `hash()` is salted per process, so the simulator was not reproducible. | CRC32 seeds and pre-drawn random streams; shocks persist in a file so appended weeks stay consistent. |
+| Hard-coded holiday dates. | Real retail calendar from the `holidays` package, plus Valentine's Day, Halloween, New Year's Eve and Black Friday. |
 
-### Drift event at day 500
+## Quick start
 
-At **day 500 (absolute from 2022-01-01, ≈ May 2023)**, demand for all SKUs in **store S01** is multiplied by **2.5×**. This simulates a sudden market shock — e.g. a competitor closure or viral product moment.
+### One command: the full stack
 
-The drift detector catches this within one monitoring cycle (PSI = 1.73 across all 14 features), writes `data/retrain_flag.json`, and the retraining pipeline is triggered automatically.
-
-```
-Store S01 demand:  ──────────────────╗ ×2.5
-                                   day 500
-Store S02/S03:     ──────────────────────────  (no drift)
-```
-
-### Appending new data
-
-The `--append --weeks N` flags let the CI/CD pipeline add new weeks of data incrementally without regenerating history, keeping the DVC snapshot consistent across runs.
-
----
-
-## Quick Start
-
-**Prerequisites:** Docker Desktop, Python 3.11, Git
+Needs Docker Desktop.
 
 ```bash
-# 1. Clone and activate environment
-git clone <repo-url> && cd demand-forcasting
-python -m venv .venv
-source .venv/Scripts/activate        # Windows Git Bash
-# .venv\Scripts\Activate.ps1          # Windows PowerShell
-
-pip install -r requirements.txt
-
-# 2. Generate synthetic data and train the first champion
-python src/simulate_data.py
-python src/train.py
-
-# 3. Start the MLflow server (keep running in a separate terminal)
-mlflow server \
-  --host 127.0.0.1 --port 5000 \
-  --backend-store-uri sqlite:///mlflow.db \
-  --default-artifact-root ./mlruns \
-  --serve-artifacts
-
-# 4. Launch the full monitoring stack
-docker compose up -d
+docker compose up -d --build                 # first start trains a champion (a few minutes)
+docker compose --profile traffic up -d       # optional: simulated client traffic
 ```
 
-### Service URLs
-
-| Service | URL | Credentials |
+| Service | URL | Notes |
 |---|---|---|
-| Prediction API | http://localhost:8000/docs | — |
-| MLflow UI | http://localhost:5000 | — |
-| Grafana Dashboard | http://localhost:3000 | admin / admin |
-| Prometheus | http://localhost:9090/targets | — |
-| Drift metrics | http://localhost:8001/metrics | — |
+| Forecast API | http://localhost:8000/docs | set `API_KEY` to require an `X-API-Key` header |
+| MLflow | http://localhost:5000 | Postgres backend, MinIO artifact store |
+| Grafana | http://localhost:3000 | admin / admin, dashboard provisioned |
+| Prometheus | http://localhost:9090 | scrapes the API and the monitor |
+| MinIO console | http://localhost:9001 | minioadmin / minioadmin |
 
----
-
-## Tech Stack
-
-| Layer | Technology | Role |
-|---|---|---|
-| Data generation | NumPy, Pandas, PyArrow | Synthetic demand simulation with seasonality and drift |
-| Data versioning | DVC | Git-tracked pointers to raw Parquet snapshots |
-| Feature engineering | Custom `FeatureStore` | Identical features at training and inference time |
-| ML models | Prophet, XGBoost, PyTorch LSTM | Three architectures compete each retraining cycle |
-| Experiment tracking | MLflow 3.12 | Params, metrics, artifacts, model registry |
-| Drift detection | Evidently AI | Population Stability Index on 14 input features |
-| Serving | FastAPI, Uvicorn | Async /predict and /batch endpoints |
-| Containerisation | Docker Compose | api · drift-detector · nginx · prometheus · grafana |
-| Metrics | Prometheus, Grafana | Live dashboard with 6 production panels |
-| CI/CD | GitHub Actions | Weekly cron retraining + workflow_dispatch trigger |
-
----
-
-## Project Structure
-
-```
-demand-forecasting/
-├── app/
-│   ├── main.py                  # FastAPI: /predict /batch /health /metrics
-│   └── schemas.py               # Pydantic request/response models
-├── src/
-│   ├── simulate_data.py         # Synthetic demand generator with drift at day 500
-│   ├── features.py              # FeatureStore — training-serving feature parity
-│   ├── train.py                 # Train Prophet, XGBoost, LSTM; register best
-│   └── promote.py               # Champion/challenger evaluation with audit log
-├── monitoring/
-│   ├── drift_detector.py        # Evidently drift scoring sidecar (hourly)
-│   ├── metrics.py               # Prometheus metric definitions
-│   ├── prometheus.yml           # Scrape configuration
-│   └── mlflow-proxy.conf        # Nginx: rewrites Host header for Docker networking
-├── simulator/
-│   └── traffic.py               # Async load generator (20 req/min, 3× on Fridays)
-├── dashboards/
-│   ├── grafana_dashboard.json   # 6-panel production monitor dashboard
-│   ├── datasources.yaml         # Prometheus datasource auto-provisioning
-│   └── dashboards.yaml          # Grafana dashboard auto-provisioning config
-├── scripts/
-│   └── run_weekly_retrain.sh    # Local retrain loop: simulate → train → promote
-├── tests/
-│   ├── test_features.py
-│   ├── test_train.py
-│   └── test_api.py
-├── .github/workflows/
-│   └── weekly_retrain.yml       # Cron: every Monday 02:00 UTC
-├── docker-compose.yml           # Full stack definition
-├── Dockerfile                   # API image (python:3.11-slim, CPU-only torch)
-├── requirements.txt             # Full dependency list
-└── requirements-api.txt         # Minimal deps for the Docker API image
-```
-
----
-
-## The MLOps Closed Loop
-
-```
-Drift detected → retrain_flag.json written
-       ↓
-run_weekly_retrain.sh (or GitHub Actions on Monday)
-       ↓
-simulate new week of data → DVC snapshot
-       ↓
-train.py: Prophet + XGBoost + LSTM on updated dataset
-       ↓
-promote.py: challenger MAPE vs champion MAPE
-  if improvement > 2% → promote to "champion" alias
-  else               → reject, log decision
-       ↓
-API reload thread picks up new champion within 5 minutes
-       ↓
-Grafana shows MAPE recovery on dashboard
-```
-
-### Key design decisions
-
-**Training-serving feature parity** — `FeatureStore.transform()` works identically on a 43,800-row training DataFrame and a single-row inference request. Any divergence between the two is training-serving skew, the most common production ML bug.
-
-**Fault-tolerant startup** — The API starts even if MLflow is temporarily unreachable. The background reload thread retries every 30 seconds until the champion model loads, then switches to the 5-minute hot-swap cadence.
-
-**Immutable promotion log** — Every promotion decision (promote or reject) is appended to `data/promotion_log.jsonl` with both MAPEs, delta, and timestamp. This is the audit trail for the model governance story.
-
----
-
-## Key Results
-
-| Metric | Value |
-|---|---|
-| Champion model MAPE | **7.78%** |
-| Drift detected (PSI) | **1.73** — caught on first hourly cycle |
-| Promotion threshold | 2% relative MAPE improvement |
-| Models compared per cycle | 3 (Prophet, XGBoost, LSTM) |
-| API latency p95 | < 80 ms on `/predict` |
-| Data scale | 43,800 rows · 730 days · 20 SKUs · 3 stores |
-| Serving frequency | 20 req/min baseline, 60 req/min on Fridays |
-
----
-
-## API Reference
-
-### `POST /predict` — single SKU forecast
-
-```json
-{
-  "sku_id": "SKU_001",
-  "store_id": "S01",
-  "forecast_date": "2026-06-02",
-  "horizon_days": 7
-}
-```
-
-Response includes `model_version`, `model_type`, and 7 `ForecastPoint` objects each with `predicted_demand`, `lower_bound`, `upper_bound`.
-
-### `POST /batch` — multiple SKUs in one call
-
-```json
-{
-  "requests": [
-    {"sku_id": "SKU_001", "store_id": "S01", "forecast_date": "2026-06-02", "horizon_days": 7},
-    {"sku_id": "SKU_005", "store_id": "S03", "forecast_date": "2026-06-02", "horizon_days": 7}
-  ]
-}
-```
-
-### `GET /health` — uptime and loaded model version
-
-### `GET /metrics` — Prometheus scrape endpoint
-
----
-
-## Running the End-to-End Test
+Run a retraining cycle inside the stack:
 
 ```bash
-# Confirm drift was already detected at startup
-cat data/retrain_flag.json
-
-# Run the full retrain + promotion cycle
-bash scripts/run_weekly_retrain.sh
-
-# Inspect promotion decisions
-python -c "
-import json
-for line in open('data/promotion_log.jsonl'):
-    e = json.loads(line)
-    print(f\"{e['decision'].upper():7s} v{e['old_version']} → v{e['new_version']}  \
-MAPE {e['old_mape']:.1%} → {e['new_mape']:.1%}\")
-"
-
-# Send test traffic and watch Grafana at http://localhost:3000
-python simulator/traffic.py --duration-minutes 5
+docker compose run --rm bootstrap python scripts/retrain.py --append-weeks 1 --shock S02:1.8 --force
 ```
 
----
+### Local development
 
-## CI/CD
+```bash
+python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\Activate.ps1
+pip install -r requirements-dev.txt
 
-The GitHub Actions workflow (`.github/workflows/weekly_retrain.yml`) fires every **Monday at 02:00 UTC**. Steps:
+python src/simulate_data.py                  # 730 days of simulated sales
+python src/train.py --fast                   # XGBoost + LightGBM, 4-week backtest (about a minute)
+python src/train.py                          # all four models, 8-week backtest
+uvicorn app.main:app --port 8000             # serve @champion
+python monitoring/monitor.py --once          # one drift + accuracy check, printed as JSON
+python scripts/retrain.py --append-weeks 1 --shock S02:1.8 --force
+```
 
-1. Pull latest DVC data snapshot
-2. Append one new week of simulated demand
-3. Retrain all three model architectures against the configured `MLFLOW_TRACKING_URI` secret
-4. Run champion/challenger evaluation and promote if MAPE improves by >2%
-5. Upload `data/promotion_log.jsonl` as a workflow artifact
+Without `MLFLOW_TRACKING_URI`, MLflow stores runs and the registry locally. Set it to use a server.
 
-Trigger manually via the **Actions → Run workflow** button using `workflow_dispatch`.
+### Run the demo locally
 
-### Required GitHub secret
+```bash
+python demo/build_state.py                   # simulate, train the first champion, warm up, snapshot
+uvicorn demo.app:app --port 7860             # open http://localhost:7860
+```
 
-| Secret | Value |
+## Deploying the live demo
+
+The demo is a single Docker container (`demo/Dockerfile`) that fits the free CPU tier of
+[Hugging Face Spaces](https://huggingface.co/docs/hub/spaces-sdks-docker). It bakes the starting state
+into the image at build time, so it starts in seconds and **Reset** always returns to the same state.
+
+1. Create a Hugging Face access token with write permission.
+2. In the GitHub repository, add the secret `HF_TOKEN` and the variable `HF_SPACE`
+   (for example `your-hf-username/demand-forecasting-mlops`).
+3. Run the **Deploy demo to Hugging Face Spaces** workflow, or push to `main`.
+
+The workflow creates the Space if needed and uploads the code, with `demo/Dockerfile` as the Space's
+Dockerfile and `demo/README.space.md` as its card. Free Spaces sleep after a period without visitors
+and wake on the next visit.
+
+## API
+
+| Endpoint | Purpose |
 |---|---|
-| `MLFLOW_TRACKING_URI` | Public URL of your MLflow server (e.g. via ngrok or a cloud VM) |
+| `POST /predict` | Forecast one series: `sku_id`, `store_id`, `forecast_date`, `horizon_days` (≤ 28), optional `planned_promotions` and `planned_price` for what-if forecasts |
+| `POST /batch` | Up to 200 forecasts in one call, vectorised |
+| `GET /model-info` | Champion and shadow challenger: version, model type, backtest metrics, interval coverage |
+| `POST /admin/reload` | Reload models from the registry now |
+| `GET /health` | Status, loaded versions, last date with data |
+| `GET /metrics` | Prometheus metrics: request latency, live MAPE by store and role, PSI, retrain triggers |
 
----
-
-## Environment Variables
-
-Copy `.env.example` to `.env` and fill in values:
-
-```env
-MLFLOW_TRACKING_URI=http://127.0.0.1:5000
-MLFLOW_EXPERIMENT_NAME=demand-forecast
-MODEL_REGISTRY_NAME=demand-forecast
-DRIFT_THRESHOLD=0.25
-MAPE_IMPROVEMENT_THRESHOLD=0.02
-PROMETHEUS_PORT=8001
+```bash
+curl -X POST localhost:8000/predict -H 'Content-Type: application/json' \
+  -d '{"sku_id": "SKU_001", "store_id": "S01", "forecast_date": "2024-01-01", "horizon_days": 7,
+       "planned_promotions": ["2024-01-03"]}'
 ```
+
+Each forecast point has `predicted_demand` and a 90% interval (`lower_bound`, `upper_bound`). Forecasts
+are made as of the requested origin, using only data before it.
+
+## Project structure
+
+```
+app/            FastAPI service: serving state, shadow mode, prediction logging
+src/            simulator, retail calendar, feature store, forecasters, training, promotion
+monitoring/     drift (PSI), live accuracy, monitor sidecar, Prometheus metrics, prediction store
+demo/           live sandbox: engine, web UI (HTML + Chart.js), Dockerfile for Hugging Face Spaces
+scripts/        bootstrap, retraining cycle, weekly wrappers (bash and PowerShell)
+simulator/      client traffic generator for the Docker stack
+dashboards/     Grafana dashboard and provisioning
+docker/         MLflow server image
+tests/          unit tests, an end-to-end integration test, a Locust load test
+.github/        CI (lint, tests, image builds), weekly retraining, demo deployment
+```
+
+## Testing and CI
+
+```bash
+pytest                       # unit tests (~10 s)
+pytest -m integration        # simulate → train → shock → retrain → promote, end to end (~30 s)
+ruff check .
+locust -f tests/load/locustfile.py --host http://localhost:8000
+```
+
+GitHub Actions runs lint, unit and integration tests, and builds both Docker images on every push.
+`weekly_retrain.yml` appends a week of data and runs the retraining cycle every Monday, either against
+a remote MLflow server (`MLFLOW_TRACKING_URI` secret) or self-contained.
+
+## Configuration
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MLFLOW_TRACKING_URI` | local store | MLflow server |
+| `API_KEY` | unset | require `X-API-Key` on prediction endpoints |
+| `SHADOW_ENABLED` | `true` | run `@challenger` in shadow mode |
+| `MODEL_RELOAD_INTERVAL` | `60` | seconds between registry alias checks |
+| `MAPE_IMPROVEMENT_THRESHOLD` | `0.02` | relative MAPE gain needed for promotion |
+| `MIN_SHADOW_POINTS` | `300` | live shadow forecasts needed for shadow-based promotion |
+| `PERF_DEGRADATION` | `0.5` | accuracy alarm when live MAPE > (1 + this) × backtest MAPE |
+| `DRIFT_THRESHOLD` | calibrated | override the calibrated PSI threshold |
+| `MONITOR_INTERVAL` | `900` | seconds between monitor checks |
+
+## Tech stack
+
+pandas · XGBoost · LightGBM · Optuna · Prophet · PyTorch · MLflow (registry with aliases) · FastAPI ·
+Prometheus · Grafana · Postgres · MinIO · Docker Compose · DVC · GitHub Actions · pytest · ruff · Locust ·
+Chart.js

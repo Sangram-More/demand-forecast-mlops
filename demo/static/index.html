@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Demand Forecasting MLOps · Live Sandbox</title>
+  <meta name="description" content="Interactive demo of a demand forecasting MLOps pipeline: drift detection, live accuracy monitoring, retraining and champion/challenger promotion on replayed simulated data.">
+  <link rel="stylesheet" href="style.css">
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+<div class="viz-root">
+  <header class="top">
+    <div>
+      <h1>Demand Forecasting MLOps <span class="muted">· live sandbox</span></h1>
+      <p class="sub">60 SKU-store series · XGBoost / LightGBM / Prophet / LSTM compared by rolling-origin backtest · drift + live accuracy monitoring · champion/challenger with shadow deployment</p>
+    </div>
+    <nav class="links">
+      <a href="/docs" target="_blank" rel="noopener">API docs</a>
+      <a href="/model-info" target="_blank" rel="noopener">/model-info</a>
+      <a href="/metrics" target="_blank" rel="noopener">/metrics</a>
+      <a id="repo-link" href="https://github.com/Sangram-More/demand-forecast-mlops" target="_blank" rel="noopener">GitHub</a>
+    </nav>
+  </header>
+
+  <div class="banner" role="note">
+    <strong>Simulated data, real pipeline.</strong>
+    Sales come from a seeded simulator and are replayed one week at a time. The models, monitoring,
+    retraining and promotion logic are the same production code that runs in the Docker stack.
+    This sandbox is shared by every visitor: use <em>Reset</em> to start over.
+  </div>
+
+  <section class="cards" aria-label="Current status">
+    <div class="card"><div class="label">Simulated today</div><div class="value" id="k-date">…</div><div class="hint" id="k-weeks"></div></div>
+    <div class="card"><div class="label">Champion</div><div class="value" id="k-champ">…</div><div class="hint" id="k-champ-mape"></div></div>
+    <div class="card"><div class="label">Shadow challenger</div><div class="value" id="k-chal">none</div><div class="hint" id="k-chal-mape"></div></div>
+    <div class="card"><div class="label">Live MAPE (28 days)</div><div class="value" id="k-live">…</div><div class="hint" id="k-live-hint"></div></div>
+    <div class="card"><div class="label">Input drift (max PSI)</div><div class="value" id="k-psi">…</div><div class="hint" id="k-psi-hint"></div></div>
+    <div class="card"><div class="label">Retrain flag</div><div class="value" id="k-flag">…</div><div class="hint" id="k-flag-hint"></div></div>
+  </section>
+
+  <section class="panel controls" aria-label="Scenario controls">
+    <div class="guide" id="guide" aria-live="polite"></div>
+    <ol class="steps">
+      <li>
+        <span class="step-title">Replay time</span>
+        <div class="row">
+          <button id="btn-adv1" class="primary">Advance 1 week</button>
+          <button id="btn-adv4">Advance 4 weeks</button>
+        </div>
+        <span class="small">Forecasts all 60 series, then the week's actual sales arrive and the monitor runs.</span>
+      </li>
+      <li>
+        <span class="step-title">Inject a demand shock</span>
+        <div class="row">
+          <label for="shock-store" class="sr-only">Store</label>
+          <select id="shock-store"><option>S01</option><option selected>S02</option><option>S03</option></select>
+          <label for="shock-mult" class="inline">×<output id="shock-mult-out">1.8</output></label>
+          <input id="shock-mult" type="range" min="0.4" max="2.5" step="0.1" value="1.8" aria-label="Demand multiplier">
+          <button id="btn-shock">Schedule shock</button>
+        </div>
+        <span class="small">A persistent regime change (e.g. a competitor closing) from next week on.</span>
+      </li>
+      <li>
+        <span class="step-title">Retrain and decide</span>
+        <div class="row">
+          <button id="btn-retrain">Retrain</button>
+          <button id="btn-promote">Re-evaluate challenger</button>
+        </div>
+        <span class="small">Backtests new models; the challenger is promoted only if it beats the champion on unseen weeks or in shadow.</span>
+      </li>
+    </ol>
+    <div class="row end">
+      <span id="busy" class="busy" hidden>Working…</span>
+      <button id="btn-reset" class="ghost">Reset sandbox</button>
+    </div>
+  </section>
+
+  <section class="grid2">
+    <figure class="panel">
+      <figcaption>
+        <h2>Live accuracy by store</h2>
+        <p class="small">Weekly MAPE of the champion's forecasts once actuals arrive. Dashed: offline backtest MAPE and the alarm limit (1.5×).</p>
+      </figcaption>
+      <div class="chart"><canvas id="c-mape" role="img" aria-label="Weekly live MAPE per store"></canvas></div>
+      <details><summary>Table view</summary><div id="t-mape" class="table-wrap"></div></details>
+    </figure>
+    <figure class="panel">
+      <figcaption>
+        <h2>Input drift by store</h2>
+        <p class="small">PSI of the model's level-relative lag features vs the same season last year. Alarm needs two weeks in a row above the calibrated threshold.</p>
+      </figcaption>
+      <div class="chart"><canvas id="c-psi" role="img" aria-label="PSI per store per weekly check"></canvas></div>
+      <details><summary>Table view</summary><div id="t-psi" class="table-wrap"></div></details>
+    </figure>
+  </section>
+
+  <section class="panel">
+    <div class="explorer-head">
+      <div>
+        <h2>Forecast explorer</h2>
+        <p class="small">Last 12 weeks of actuals, the champion's past forecasts, and the next 14 days with a 90% conformal interval.</p>
+      </div>
+      <div class="row">
+        <label for="sel-sku">SKU</label><select id="sel-sku"></select>
+        <label for="sel-store">Store</label><select id="sel-store"><option>S01</option><option selected>S02</option><option>S03</option></select>
+        <label class="inline"><input type="checkbox" id="chk-promo"> What-if: promotion on days 3–5</label>
+      </div>
+    </div>
+    <div class="chart tall"><canvas id="c-series" role="img" aria-label="Actual demand and forecasts for the selected series"></canvas></div>
+    <p class="small" id="series-note"></p>
+  </section>
+
+  <section class="grid2">
+    <div class="panel">
+      <h2>What happened</h2>
+      <ul id="events" class="events"></ul>
+    </div>
+    <div class="panel">
+      <h2>Promotion decisions</h2>
+      <div id="promotions" class="table-wrap"></div>
+      <h2 class="mt">How it works</h2>
+      <ul class="how">
+        <li><b>Model selection:</b> every candidate is scored by a rolling-origin backtest through the same forecaster code the API serves, so offline and online numbers are comparable.</li>
+        <li><b>Intervals:</b> split-conformal, calibrated per horizon day on backtest residuals.</li>
+        <li><b>Drift:</b> PSI on inference features vs a same-season reference, with an alarm threshold calibrated on history.</li>
+        <li><b>Accuracy:</b> logged forecasts are joined with actuals when they arrive; a store whose MAPE exceeds 1.5× the backtest raises the flag.</li>
+        <li><b>Promotion:</b> challenger vs champion on weeks neither has seen, plus live shadow forecasts on identical requests.</li>
+      </ul>
+    </div>
+  </section>
+
+  <footer class="foot">Built with FastAPI, MLflow, XGBoost, LightGBM, Optuna, Prophet and PyTorch. All data is synthetic.</footer>
+</div>
+</body>
+</html>
