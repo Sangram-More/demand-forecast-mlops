@@ -1,16 +1,23 @@
-"""Simulated production traffic generator: sends async POST /batch requests at configurable rates."""
+"""Simulated production traffic: async POST /batch requests at a configurable rate.
+
+Forecasts always start the day after the API's last observed date (`/health`
+-> data_end), so the replayed simulation behaves like live traffic: when a new
+week of actuals is appended, requests move forward with it and the monitor
+can score them against what actually happened.
+"""
 
 import asyncio
 import json
 import os
 import random
 import time
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import httpx
 
 API_URL = os.getenv("API_URL", "http://127.0.0.1:8000")
+API_KEY = os.getenv("API_KEY") or None
 REQUESTS_PER_MINUTE = int(os.getenv("REQUESTS_PER_MINUTE", "20"))
 TRAFFIC_LOG = Path("data/traffic_log.jsonl")
 
@@ -22,23 +29,30 @@ def _is_friday() -> bool:
     return datetime.now().weekday() == 4
 
 
-def _random_batch_payload(n: int) -> dict:
-    """Build a /batch request with n random SKU+store pairs."""
-    pairs = [
-        {
-            "sku_id": random.choice(SKU_IDS),
-            "store_id": random.choice(STORE_IDS),
-            "forecast_date": str(date.today() + timedelta(days=1)),
-            "horizon_days": 7,
-        }
-        for _ in range(n)
-    ]
-    return {"requests": pairs}
+async def _forecast_start(client: httpx.AsyncClient) -> str:
+    """Day after the last observed actual (the simulation's 'tomorrow')."""
+    try:
+        r = await client.get(f"{API_URL}/health", timeout=10.0)
+        data_end = r.json().get("data_end")
+        if data_end:
+            return str(date.fromisoformat(data_end) + timedelta(days=1))
+    except Exception:
+        pass
+    return str(date.today() + timedelta(days=1))
+
+
+def _random_batch_payload(n: int, forecast_date: str) -> dict:
+    """Build a /batch request with n distinct random SKU+store pairs."""
+    universe = [(s, st) for s in SKU_IDS for st in STORE_IDS]
+    pairs = random.sample(universe, k=min(n, len(universe)))
+    return {"requests": [{"sku_id": s, "store_id": st, "forecast_date": forecast_date,
+                          "horizon_days": 7} for s, st in pairs]}
 
 
 async def _send_batch(client: httpx.AsyncClient, payload: dict) -> dict | None:
     try:
-        resp = await client.post(f"{API_URL}/batch", json=payload, timeout=30.0)
+        headers = {"X-API-Key": API_KEY} if API_KEY else {}
+        resp = await client.post(f"{API_URL}/batch", json=payload, headers=headers, timeout=30.0)
         resp.raise_for_status()
         return resp.json()
     except Exception as exc:
@@ -48,7 +62,7 @@ async def _send_batch(client: httpx.AsyncClient, payload: dict) -> dict | None:
 def _log_result(payload: dict, result: dict | None, latency_ms: float) -> None:
     TRAFFIC_LOG.parent.mkdir(parents=True, exist_ok=True)
     entry = {
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": datetime.now(tz=UTC).isoformat(),
         "n_skus": len(payload["requests"]),
         "latency_ms": latency_ms,
         "error": result.get("error") if result else "no_response",
@@ -85,7 +99,7 @@ async def run(
             effective_interval = interval / 3 if _is_friday() else interval
 
             n_skus = random.randint(5, 15)
-            payload = _random_batch_payload(n_skus)
+            payload = _random_batch_payload(n_skus, await _forecast_start(client))
 
             t0 = time.monotonic()
             result = await _send_batch(client, payload)
@@ -102,7 +116,7 @@ async def run(
             if now >= report_at:
                 avg_lat = totals["latency_sum"] / max(totals["sent"], 1)
                 print(
-                    f"[{datetime.utcnow().strftime('%H:%M:%S')}] "
+                    f"[{datetime.now(tz=UTC).strftime('%H:%M:%S')}] "
                     f"sent={totals['sent']}  errors={totals['errors']}  "
                     f"avg_latency={avg_lat:.0f}ms  "
                     f"{'FRIDAY 3x' if _is_friday() else ''}"
@@ -124,7 +138,7 @@ if __name__ == "__main__":
                         help="Stop after this many minutes (default: run until Ctrl+C)")
     args = parser.parse_args()
 
-    API_URL = args.api_url
+    API_URL = args.api_url.rstrip("/")
     print(f"Sending {args.rpm} req/min to {args.api_url}/batch  (3x on Fridays)")
     if args.duration_minutes:
         print(f"Running for {args.duration_minutes:.0f} minute(s).")

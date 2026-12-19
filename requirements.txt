@@ -1,28 +1,30 @@
-# Data
-numpy
-pandas
-pyarrow
+# Runtime + training dependencies (pinned for reproducibility).
+# PyTorch is installed separately in Docker/CI from the CPU wheel index:
+#   pip install torch==2.12.0 --index-url https://download.pytorch.org/whl/cpu
 
-# ML models
-prophet
-xgboost
-torch
-scikit-learn
+# Data
+numpy==2.4.6
+pandas==2.3.3
+pyarrow==23.0.1
+holidays==0.97
+
+# Models
+xgboost==3.2.0
+lightgbm==4.7.0
+optuna==5.1.0
+prophet==1.3.0
+scikit-learn==1.8.0
+joblib==1.5.3
+torch==2.12.0
 
 # MLOps
-mlflow
-dvc
+mlflow==3.12.0
+matplotlib==3.10.9
 
-# Serving
-fastapi
-uvicorn
-pydantic
-
-# Monitoring
-evidently
-prometheus-client
-prometheus-fastapi-instrumentator
-
-# Testing
-pytest
-httpx
+# Serving and monitoring
+fastapi==0.136.3
+uvicorn[standard]==0.48.0
+pydantic==2.13.4
+httpx==0.28.1
+prometheus-client==0.25.0
+prometheus-fastapi-instrumentator==7.1.0

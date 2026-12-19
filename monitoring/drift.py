@@ -88,14 +88,19 @@ def windowed_psi(reference: pd.DataFrame, current: pd.DataFrame, cols: list[str]
     return out
 
 
+MIN_THRESHOLD = 0.75
+
+
 def calibrate_threshold(features: pd.DataFrame, cols: list[str], window_days: int = 14,
-                        step_days: int = 7, quantile: float = 0.95) -> dict:
+                        step_days: int = 7, quantile: float = 0.95,
+                        floor: float = MIN_THRESHOLD) -> dict:
     """Null distribution of windowed PSI on historical data -> alarm threshold.
 
     The textbook PSI > 0.25 rule assumes large, independent samples. A 14-day
     window of 20 SKUs is small and autocorrelated, so normal weeks routinely
     exceed 0.25. Replaying the same check over history and taking a high
-    quantile gives a threshold with a known false-alarm rate instead.
+    quantile gives a threshold with a known false-alarm rate instead. A floor
+    guards against short histories whose null distribution is too narrow.
     """
     feats = features[["date", "store_id", *cols]].copy()
     first = feats["date"].min() + pd.Timedelta(days=YOY_DAYS + REF_PAD_DAYS)
@@ -106,10 +111,13 @@ def calibrate_threshold(features: pd.DataFrame, cols: list[str], window_days: in
         cur = feats[(feats["date"] >= s) & (feats["date"] < s + pd.Timedelta(days=window_days))]
         values += [v["max"] for v in windowed_psi(feats, cur, cols).values()]
     if not values:
-        return {"threshold": 0.25, "quantile": quantile, "n_windows": 0, "method": "default"}
+        return {"threshold": floor, "quantile": quantile, "n_windows": 0, "method": "default"}
     arr = np.array(values)
+    q = float(np.quantile(arr, quantile))
     return {
-        "threshold": float(np.quantile(arr, quantile)),
+        "threshold": max(q, floor),
+        "empirical_quantile_value": q,
+        "floor": floor,
         "quantile": quantile,
         "n_windows": int(len(arr)),
         "median_psi": float(np.median(arr)),

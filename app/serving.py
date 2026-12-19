@@ -142,6 +142,7 @@ class ServingState:
         CHAMPION_STATE.write_text(json.dumps({
             "version": m.version, "model_type": m.model_type, "run_id": m.run_id,
             "backtest_mape": m.metrics.get("mape"),
+            "train_end": m.train_end,
             "loaded_at": datetime.now(tz=UTC).isoformat(),
         }, indent=2))
 

@@ -1,31 +1,21 @@
-# Python environment — never copy this into the image
 .venv/
+.git/
 __pycache__/
 *.pyc
-*.pyo
 .pytest_cache/
+.ruff_cache/
 *.egg-info/
-
-# MLflow artifacts — can be gigabytes
 mlruns/
-
-# Raw data — only features/ is needed inside the image
-data/raw/
-data/promotion_log.jsonl
-data/prediction_log.db
-data/traffic_log.jsonl
-data/retrain_flag.json
-data/retrain_flag.json
-
-# Logs and editor artefacts
-logs/
-.env
+mlflow.db
 *.log
-.DS_Store
-Thumbs.db
-
-# Dev-only directories not needed in the image
+logs/
+data/
 tests/
-scripts/
+docs/
 .github/
+.dvc/
 *.md
+.env
+.env.*
+demo/runtime/
+demo/runtime_snapshot/

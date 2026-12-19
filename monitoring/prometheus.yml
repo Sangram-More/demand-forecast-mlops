@@ -3,11 +3,11 @@ global:
   evaluation_interval: 15s
 
 scrape_configs:
-  - job_name: 'demand-forecast-api'
+  - job_name: demand-forecast-api
+    metrics_path: /metrics
     static_configs:
-      - targets: ['api:8000']
-    metrics_path: '/metrics'
+      - targets: ["api:8000"]
 
-  - job_name: 'drift-detector'
+  - job_name: monitor
     static_configs:
-      - targets: ['drift-detector:8001']
+      - targets: ["monitor:8001"]

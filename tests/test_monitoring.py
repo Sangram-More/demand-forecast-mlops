@@ -91,3 +91,16 @@ def test_live_performance_pairs_champion_and_shadow():
     assert np.isclose(perf["shadow"]["mape"], 0.10)
     assert perf["shadow_version"] == "2"
     assert perf["champion"]["coverage"] == 1.0
+
+
+def test_drift_needs_two_windows_and_ignores_episodes_the_champion_learned():
+    from monitoring.monitor import _confirm_drift
+
+    hist = [{"window_end": "2024-02-23", "drifted": []},
+            {"window_end": "2024-03-01", "drifted": ["S02"]}]
+    # S02 above twice in a row, episode started after training: confirmed.
+    assert _confirm_drift(hist, "2024-03-08", ["S02", "S03"], "2024-01-31") == (["S02"], [])
+    # Same episode, but the champion was retrained on data up to 2024-03-01.
+    assert _confirm_drift(hist, "2024-03-08", ["S02"], "2024-03-01") == ([], ["S02"])
+    # A single window above threshold is never enough.
+    assert _confirm_drift(hist[:1], "2024-03-01", ["S02"], None) == ([], [])

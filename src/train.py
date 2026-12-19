@@ -239,7 +239,7 @@ def train_lightgbm(feat_train: pd.DataFrame, n_trials: int):
             "lambda_l2": trial.suggest_float("lambda_l2", 1e-3, 10.0, log=True),
         }
         m = make(params)
-        m.fit(X_tr, y_tr, eval_set=[(X_va, y_va)], eval_metric="l1",
+        m.fit(X_tr, y_tr, eval_X=(X_va,), eval_y=(y_va,), eval_metric="l1",
               callbacks=[lgb.early_stopping(50, verbose=False)])
         trial.set_user_attr("best_iteration", int(m.best_iteration_ or 3000))
         return evaluate(va["demand"], from_target(m.predict(X_va), va))["mape"]

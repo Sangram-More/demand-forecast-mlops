@@ -41,6 +41,7 @@ CALIBRATION_FILE = Path("data/features/drift_calibration.json")
 RAW_DIR = Path("data/raw")
 RETRAIN_FLAG = Path("data/retrain_flag.json")
 CHAMPION_STATE = Path("data/champion.json")
+DRIFT_HISTORY = Path("data/drift_history.json")
 
 DRIFT_THRESHOLD_OVERRIDE = os.getenv("DRIFT_THRESHOLD")  # default: calibrated at training time
 PERF_DEGRADATION = float(os.getenv("PERF_DEGRADATION", "0.5"))  # live MAPE > 1.5x backtest
@@ -63,10 +64,8 @@ def load_actuals(raw_dir: Path = RAW_DIR) -> pd.DataFrame:
     return df
 
 
-def _champion_baseline() -> float | None:
-    if CHAMPION_STATE.exists():
-        return json.loads(CHAMPION_STATE.read_text()).get("backtest_mape")
-    return None
+def _champion_state() -> dict:
+    return json.loads(CHAMPION_STATE.read_text()) if CHAMPION_STATE.exists() else {}
 
 
 def drift_threshold() -> tuple[float, str]:
@@ -77,8 +76,44 @@ def drift_threshold() -> tuple[float, str]:
     return 0.25, "default"
 
 
+def _confirm_drift(hist: list[dict], window_end: str, above: list[str],
+                   train_end: str | None) -> tuple[list[str], list[str]]:
+    """Split stores above threshold into (confirmed, already_learned).
+
+    A store is confirmed when it was also above threshold in the latest earlier
+    weekly window (>= 7 days before this one): one noisy week should not
+    trigger a retrain. A drift episode that began on or before the champion's
+    training cut-off is already in its training data, so the retrain it caused
+    has handled it: it is reported, but does not request another retrain.
+    The level-relative features take ~28 days to settle after a level shift.
+    """
+    cutoff = pd.Timestamp(window_end) - pd.Timedelta(days=7)
+    earlier = [h for h in hist if pd.Timestamp(h["window_end"]) <= cutoff]
+    previous = set(earlier[-1]["drifted"]) if earlier else set()
+    confirmed, learned = [], []
+    for store in above:
+        if store not in previous:
+            continue
+        # Walk back to the first window of this store's current episode.
+        start = window_end
+        for h in reversed(earlier):
+            if store not in h["drifted"]:
+                break
+            start = h["window_end"]
+        if train_end and pd.Timestamp(start) <= pd.Timestamp(train_end) + pd.Timedelta(days=7):
+            learned.append(store)
+        else:
+            confirmed.append(store)
+    return sorted(confirmed), sorted(learned)
+
+
 def check_drift(reference: pd.DataFrame, current: pd.DataFrame) -> dict:
-    """Per-store PSI of the latest inference features vs a same-season reference."""
+    """Per-store PSI of the latest inference features vs a same-season reference.
+
+    A store only counts as drifted when it exceeds the threshold in two
+    distinct weekly windows in a row: one noisy week (a holiday shifting
+    weekday, a promotion cluster) should not trigger a retrain.
+    """
     if current.empty or len(current) < MIN_DRIFT_ROWS:
         return {"status": "insufficient_data", "rows": int(len(current))}
     threshold, source = drift_threshold()
@@ -87,6 +122,14 @@ def check_drift(reference: pd.DataFrame, current: pd.DataFrame) -> dict:
     if not by_store:
         return {"status": "insufficient_data", "rows": int(len(current))}
     worst = max(by_store, key=lambda s: by_store[s]["max"])
+    window_end = str(cur["date"].max().date())
+    above = sorted(s for s, v in by_store.items() if v["max"] > threshold)
+    hist = json.loads(DRIFT_HISTORY.read_text()) if DRIFT_HISTORY.exists() else []
+    hist = [h for h in hist if h["window_end"] != window_end]
+    confirmed, learned = _confirm_drift(hist, window_end, above, _champion_state().get("train_end"))
+    hist.append({"window_end": window_end, "drifted": above})
+    DRIFT_HISTORY.parent.mkdir(parents=True, exist_ok=True)
+    DRIFT_HISTORY.write_text(json.dumps(hist[-60:], indent=1))
     feature_max = {c: max(v["scores"][c] for v in by_store.values()) for c in DRIFT_MONITORED_COLS}
     return {
         "status": "ok",
@@ -97,8 +140,10 @@ def check_drift(reference: pd.DataFrame, current: pd.DataFrame) -> dict:
         "max_psi": by_store[worst]["max"],
         "max_feature": by_store[worst]["feature"],
         "max_store": worst,
-        "drifted_stores": [s for s, v in by_store.items() if v["max"] > threshold],
-        "drift": by_store[worst]["max"] > threshold,
+        "stores_above_threshold": above,
+        "drifted_stores": confirmed,
+        "drift_already_learned": learned,
+        "drift": bool(confirmed),
         "threshold": threshold,
         "threshold_source": source,
     }
@@ -173,15 +218,21 @@ def run_check() -> dict:
     reference = pd.read_parquet(REFERENCE_PARQUET)
     reference["date"] = pd.to_datetime(reference["date"])
     drift = check_drift(reference, recent_features(DRIFT_WINDOW_DAYS))
-    perf = check_performance(forecast_points(), load_actuals(), _champion_baseline())
+    champ = _champion_state()
+    points = forecast_points()
+    if champ.get("version") and not points.empty:
+        # Judge the champion we serve now, not forecasts made by a model it replaced.
+        stale = (points["role"] == "champion") & (points["model_version"].astype(str) != str(champ["version"]))
+        points = points[~stale]
+    perf = check_performance(points, load_actuals(), champ.get("backtest_mape"))
     push_metrics(drift, perf)
     flag = update_retrain_flag(drift, perf)
     result = {"checked_at": datetime.now(tz=UTC).isoformat(),
               "drift": drift, "performance": perf, "retrain": flag}
     if drift.get("status") == "ok":
+        state = "DRIFT" if drift["drift"] else ("watch" if drift["stores_above_threshold"] else "stable")
         log.info("Drift: max PSI %.2f (%s, %s) vs threshold %.2f -> %s", drift["max_psi"],
-                 drift["max_store"], drift["max_feature"], drift["threshold"],
-                 "DRIFT" if drift["drift"] else "stable")
+                 drift["max_store"], drift["max_feature"], drift["threshold"], state)
     else:
         log.info("Drift: %s (%d rows)", drift["status"], drift.get("rows", 0))
     champ = perf.get("champion", {})

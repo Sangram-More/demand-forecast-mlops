@@ -58,3 +58,7 @@ data/champion.json
 data/reports/
 data/raw/_shocks.json
 demo/runtime/
+demo/runtime_snapshot/
+data/drift_history.json
+data/demo_events.jsonl
+data/demo_checks.jsonl

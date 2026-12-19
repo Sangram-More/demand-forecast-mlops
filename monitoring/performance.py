@@ -72,12 +72,13 @@ def live_performance(points: pd.DataFrame, actuals: pd.DataFrame,
 
 
 def weekly_history(points: pd.DataFrame, actuals: pd.DataFrame) -> pd.DataFrame:
-    """Live MAPE per ISO week, role and store (for charts)."""
+    """Live MAPE per week (Sunday start), role and store (for charts)."""
     m = matured_points(points, actuals)
     m = m[m["y"] > 0]
     if m.empty:
         return pd.DataFrame(columns=["week", "role", "store_id", "mape", "n"])
-    m["week"] = m["target_date"] - pd.to_timedelta(m["target_date"].dt.dayofweek, unit="D")
+    # Weeks start on Sunday, matching the simulator's weekly batches of actuals
+    m["week"] = m["target_date"] - pd.to_timedelta((m["target_date"].dt.dayofweek + 1) % 7, unit="D")
     m["ape"] = np.abs(m["y"] - m["yhat"]) / m["y"]
     g = m.groupby(["week", "role", "store_id"])["ape"].agg(["mean", "size"]).reset_index()
     return g.rename(columns={"mean": "mape", "size": "n"})

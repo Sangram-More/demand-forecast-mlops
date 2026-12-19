@@ -291,6 +291,7 @@ class LoadedModel:
     metrics: dict
     intervals: ConformalIntervals
     feature_store: FeatureStore | None
+    train_end: str | None = None
 
 
 def load_registered(registry_name: str, alias: str) -> LoadedModel:
@@ -338,4 +339,5 @@ def load_registered(registry_name: str, alias: str) -> LoadedModel:
         metrics=dict(run.data.metrics),
         intervals=ConformalIntervals.from_dict(cfg.get("conformal")),
         feature_store=fs,
+        train_end=mv.tags.get("train_end") or cfg.get("train_end"),
     )
