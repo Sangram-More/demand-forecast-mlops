@@ -16,7 +16,7 @@ automatic retraining, and champion/challenger promotion with shadow deployment.
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
 ![Grafana](https://img.shields.io/badge/Grafana-12-F46800?logo=grafana&logoColor=white)
 
-**[▶ Live demo](#-live-demo)** · **[Results](#results)** · **[Architecture](#what-it-does)** ·
+**[▶ Live demo](https://demand-forecast-demo.onrender.com/ui/)** · **[Results](#results)** · **[Architecture](#what-it-does)** ·
 **[Design decisions](#design-decisions-and-problems-found)** · **[Quick start](#quick-start)**
 
 <img src="docs/images/demo.gif" width="860" alt="Demo: a demand shock hits store S02, the monitors raise the retrain flag, a challenger is trained, runs in shadow, gets promoted, and accuracy recovers">
@@ -50,7 +50,7 @@ automatic retraining, and champion/challenger promotion with shadow deployment.
 
 ## ▶ Live demo
 
-**Try it: _\<Render URL\>_** (free hosting; see [Deploying the live demo](#deploying-the-live-demo)).
+**Try it: [demand-forecast-demo.onrender.com](https://demand-forecast-demo.onrender.com/ui/)** (free hosting: if it has been idle, the first visit takes about a minute to wake it).
 
 Replay simulated weeks, inject a demand shock into a store, watch the accuracy and drift alarms fire,
 retrain, and see whether the challenger earns promotion.

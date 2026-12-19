@@ -8,6 +8,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_NO_CACHE_DIR=1 \
     DEMO_HOME=/home/user/app/demo/runtime \
+    MALLOC_ARENA_MAX=2 \
+    OMP_NUM_THREADS=1 \
     HOME=/home/user
 
 RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \

@@ -54,6 +54,17 @@ class Job:
     result: dict = field(default_factory=dict)
 
 
+def _release_memory() -> None:
+    """Hand freed memory back to the OS after a retrain (small hosts have 512 MB)."""
+    import contextlib
+    import ctypes
+    import gc
+
+    gc.collect()
+    with contextlib.suppress(OSError):  # not glibc (Windows, macOS)
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+
+
 class DemoEngine:
     def __init__(self, state: ServingState, snapshot_dir: Path | None = None) -> None:
         self.state = state
@@ -197,6 +208,8 @@ class DemoEngine:
             self.job.status, self.job.message = "failed", f"{exc}"
             self.event("error", f"Retraining failed: {exc}")
             traceback.print_exc()
+        finally:
+            _release_memory()
 
     @staticmethod
     def _decision_text(d: dict) -> str:

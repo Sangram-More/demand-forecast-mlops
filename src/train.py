@@ -451,24 +451,35 @@ def log_candidate(cand: Candidate, raw_meta: dict, tags: dict | None = None,
 
 
 def _log_model(model_type: str, model_obj, tmp: Path) -> None:
+    """Log the model with explicit pip requirements.
+
+    Without them MLflow infers requirements by loading the model in a child
+    Python process, which roughly doubles peak memory during retraining and
+    gets small containers (e.g. a 512 MB free instance) killed.
+    """
     import mlflow
 
     if model_type == "xgboost":
         import mlflow.xgboost
-        mlflow.xgboost.log_model(model_obj, name="model")
+        mlflow.xgboost.log_model(model_obj, name="model",
+                                 pip_requirements=mlflow.xgboost.get_default_pip_requirements())
     elif model_type == "lightgbm":
         import mlflow.lightgbm
-        mlflow.lightgbm.log_model(model_obj, name="model")
+        mlflow.lightgbm.log_model(model_obj, name="model",
+                                  pip_requirements=mlflow.lightgbm.get_default_pip_requirements())
     elif model_type == "lstm":
         import mlflow.pytorch
-        mlflow.pytorch.log_model(model_obj, name="model")
+        mlflow.pytorch.log_model(model_obj, name="model",
+                                 pip_requirements=mlflow.pytorch.get_default_pip_requirements())
     elif model_type == "prophet":
         pkl = tmp / "prophet_models.pkl"
         with open(pkl, "wb") as fh:
             pickle.dump(ProphetBundle(model_obj), fh)
         mlflow.log_artifact(str(pkl))
+        import prophet
         mlflow.pyfunc.log_model(name="model", python_model=_ProphetPyfunc(),
-                                artifacts={"prophet_models": str(pkl)})
+                                artifacts={"prophet_models": str(pkl)},
+                                pip_requirements=[f"prophet=={prophet.__version__}", "pandas"])
 
 
 try:
