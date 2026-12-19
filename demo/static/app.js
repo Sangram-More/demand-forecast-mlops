@@ -299,8 +299,39 @@ function startPolling() {
   }, 2000);
 }
 
+/* ── Theme ──────────────────────────────────────────────────────────────── */
+const isDark = () => {
+  const t = document.documentElement.dataset.theme;
+  return t ? t === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
+};
+
+function updateThemeButton() {
+  // The button names the theme you switch *to*.
+  $("theme-toggle").textContent = isDark() ? "☀️ Light" : "🌙 Dark";
+  $("theme-toggle").setAttribute("aria-label", isDark() ? "Switch to light mode" : "Switch to dark mode");
+}
+
+function rethemeCharts() {
+  // Chart colors are read from CSS variables, so rebuild the charts in the new palette.
+  Object.keys(charts).forEach((k) => { charts[k].destroy(); delete charts[k]; });
+  if (lastState) render(lastState).catch(() => {});
+}
+
+function toggleTheme() {
+  const next = isDark() ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem("theme", next); } catch (e) { /* private mode */ }
+  updateThemeButton();
+  rethemeCharts();
+}
+
 /* ── Wire up ────────────────────────────────────────────────────────────── */
 function init() {
+  updateThemeButton();
+  $("theme-toggle").onclick = toggleTheme;
+  window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+    if (!document.documentElement.dataset.theme) { updateThemeButton(); rethemeCharts(); }
+  });
   for (let i = 1; i <= 20; i++) {
     const v = `SKU_${String(i).padStart(3, "0")}`;
     $("sel-sku").insertAdjacentHTML("beforeend", `<option>${v}</option>`);

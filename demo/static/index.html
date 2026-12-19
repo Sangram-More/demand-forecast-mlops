@@ -5,6 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Demand Forecasting MLOps · Live Sandbox</title>
   <meta name="description" content="Interactive demo of a demand forecasting MLOps pipeline: drift detection, live accuracy monitoring, retraining and champion/challenger promotion on replayed simulated data.">
+  <script>
+    // Apply the saved theme before first paint (no flash). Default: follow the OS setting.
+    try { const t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
+  </script>
   <link rel="stylesheet" href="style.css">
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
   <script src="app.js" defer></script>
@@ -28,6 +32,7 @@
         <a class="pill" href="/docs" target="_blank" rel="noopener">API docs</a>
         <a class="pill" href="/model-info" target="_blank" rel="noopener">Model info</a>
         <a class="pill" href="/metrics" target="_blank" rel="noopener">Metrics</a>
+        <button type="button" class="pill theme-toggle" id="theme-toggle" aria-label="Switch color theme">🌙 Dark</button>
         <a class="pill solid" id="repo-link" href="https://github.com/Sangram-More/demand-forecast-mlops" target="_blank" rel="noopener">GitHub ↗</a>
       </nav>
     </div>
