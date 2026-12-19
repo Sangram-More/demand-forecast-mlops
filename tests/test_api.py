@@ -1,150 +1,122 @@
-"""Integration tests for the FastAPI prediction endpoints in app/main.py."""
-import os
-import sys
-from pathlib import Path
-from unittest.mock import MagicMock, patch
+"""API tests with an in-memory model (no MLflow server needed)."""
 
-import numpy as np
+import importlib
+
 import pandas as pd
 import pytest
-
-_ROOT = Path(__file__).resolve().parent.parent
-if str(_ROOT) not in sys.path:
-    sys.path.insert(0, str(_ROOT))
-
-# Point MLflow at the local server before importing the app
-os.environ.setdefault("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
-
 from fastapi.testclient import TestClient
 
 
-# ── Fixtures ──────────────────────────────────────────────────────────────────
+@pytest.fixture()
+def api(tmp_path, monkeypatch, raw_df, loaded_model, feature_store):
+    from monitoring import prediction_store
 
-def _make_fake_model():
-    """Return a mock pyfunc model that always predicts 100.0."""
-    m = MagicMock()
-    m.predict.return_value = np.array([100.0])
-    return m
+    monkeypatch.setattr(prediction_store, "DB_PATH", tmp_path / "pred.db")
+    import app.main as main
 
-
-def _make_fake_raw_data() -> pd.DataFrame:
-    dates = pd.date_range("2023-01-01", periods=90, freq="D")
-    rows = []
-    for store in ["S01", "S02", "S03"]:
-        for sku in [f"SKU_{i:03d}" for i in range(1, 6)]:
-            for d in dates:
-                rows.append({"date": d, "sku_id": sku, "store_id": store,
-                              "demand": 100.0, "price": 9.99, "promotion_flag": 0})
-    return pd.DataFrame(rows)
-
-
-@pytest.fixture(scope="module")
-def client():
-    """TestClient with mocked champion model and raw data."""
-    from src.features import FeatureStore
-
-    fake_model = _make_fake_model()
-    fake_raw = _make_fake_raw_data()
-    # FeatureStore must be fitted before the app loads it
-    fs = FeatureStore(state_path=Path("tests/.test_feature_state.json"))
-    fs.fit(fake_raw)
-
-    with (
-        patch("app.main._load_champion", return_value=None),
-        patch("app.main._load_raw_data", return_value=fake_raw),
-    ):
-        # Pre-populate state so we don't need a real MLflow
-        from app import main as app_module
-        from datetime import datetime, timezone
-
-        app_module._state["model"] = fake_model
-        app_module._state["model_version"] = "99"
-        app_module._state["model_type"] = "xgboost"
-        app_module._state["model_mae"] = 10.0
-        app_module._state["feature_store"] = fs
-        app_module._state["raw_data"] = fake_raw
-        app_module._state["start_time"] = datetime.now(tz=timezone.utc)
-
-        from app.main import app
-        with TestClient(app, raise_server_exceptions=True) as c:
-            yield c
+    main = importlib.reload(main)
+    st = main.state
+    monkeypatch.setattr(st, "startup", lambda: prediction_store.init_db())
+    monkeypatch.setattr(st, "start_background_refresh", lambda interval: None)
+    df = raw_df.sort_values(["sku_id", "store_id", "date"]).reset_index(drop=True)
+    st.history = df
+    st._series = {k: g for k, g in df.groupby(["sku_id", "store_id"], sort=False)}
+    st.monitor_fs = feature_store
+    st.champion = loaded_model
+    st.challenger = None
+    with TestClient(main.app) as client:
+        yield client, main, tmp_path / "pred.db"
 
 
-# ── Tests ─────────────────────────────────────────────────────────────────────
-
-def test_health_returns_ok(client):
-    resp = client.get("/health")
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["status"] == "ok"
-    assert "model_version" in data
-    assert "uptime_seconds" in data
+def _next_day(raw_df):
+    return str((raw_df["date"].max() + pd.Timedelta(days=1)).date())
 
 
-def test_predict_returns_7_days(client):
-    resp = client.post("/predict", json={
-        "sku_id": "SKU_001",
-        "store_id": "S01",
-        "forecast_date": "2023-04-01",
-        "horizon_days": 7,
-    })
-    assert resp.status_code == 200
-    body = resp.json()
-    assert len(body["forecast"]) == 7
-    assert body["model_version"] == "99"
-    assert body["model_type"] == "xgboost"
+def test_health_and_model_info(api, raw_df):
+    client, _, _ = api
+    h = client.get("/health").json()
+    assert h["status"] == "ok" and h["model_version"] == "7"
+    info = client.get("/model-info").json()
+    assert info["champion"]["model_type"] == "xgboost"
+    assert info["data_end"] == str(raw_df["date"].max().date())
+    assert info["n_series"] == 6
 
 
-def test_predict_forecast_fields(client):
-    resp = client.post("/predict", json={
-        "sku_id": "SKU_001",
-        "store_id": "S01",
-        "forecast_date": "2023-04-01",
-        "horizon_days": 3,
-    })
-    assert resp.status_code == 200
-    for point in resp.json()["forecast"]:
-        assert "date" in point
-        assert "predicted_demand" in point
-        assert point["lower_bound"] <= point["predicted_demand"]
-        assert point["upper_bound"] >= point["predicted_demand"]
+def test_predict_returns_intervals(api, raw_df):
+    client, _, db = api
+    r = client.post("/predict", json={"sku_id": "SKU_001", "store_id": "S01",
+                                      "forecast_date": _next_day(raw_df), "horizon_days": 7})
+    assert r.status_code == 200
+    body = r.json()
+    assert len(body["forecast"]) == 7 and body["interval_coverage"] == 0.9
+    for p in body["forecast"]:
+        assert p["lower_bound"] <= p["predicted_demand"] <= p["upper_bound"]
+
+    import sqlite3
+    con = sqlite3.connect(db)
+    assert con.execute("SELECT COUNT(*) FROM forecast_points").fetchone()[0] == 7
+    assert con.execute("SELECT COUNT(*) FROM feature_log").fetchone()[0] == 7
 
 
-def test_predict_latency_field(client):
-    resp = client.post("/predict", json={
-        "sku_id": "SKU_001",
-        "store_id": "S01",
-        "forecast_date": "2023-04-01",
-    })
-    assert resp.status_code == 200
-    assert resp.json()["prediction_latency_ms"] > 0
+def test_historical_forecast_uses_as_of_data(api, raw_df):
+    client, _, _ = api
+    r = client.post("/predict", json={"sku_id": "SKU_002", "store_id": "S02",
+                                      "forecast_date": "2022-10-01", "horizon_days": 3})
+    assert r.status_code == 200
+    assert r.json()["forecast"][0]["date"] == "2022-10-01"
 
 
-def test_batch_predict(client):
-    resp = client.post("/batch", json={"requests": [
-        {"sku_id": "SKU_001", "store_id": "S01", "forecast_date": "2023-04-01"},
-        {"sku_id": "SKU_002", "store_id": "S02", "forecast_date": "2023-04-01"},
-    ]})
-    assert resp.status_code == 200
-    body = resp.json()
-    assert len(body["results"]) == 2
-    assert "total_latency_ms" in body
+def test_gap_after_last_observation(api, raw_df):
+    client, _, _ = api
+    start = raw_df["date"].max() + pd.Timedelta(days=10)
+    r = client.post("/predict", json={"sku_id": "SKU_001", "store_id": "S01",
+                                      "forecast_date": str(start.date()), "horizon_days": 5})
+    assert r.status_code == 200
+    assert r.json()["forecast"][0]["date"] == str(start.date())
+    too_far = raw_df["date"].max() + pd.Timedelta(days=60)
+    r = client.post("/predict", json={"sku_id": "SKU_001", "store_id": "S01",
+                                      "forecast_date": str(too_far.date())})
+    assert r.status_code == 422
 
 
-def test_horizon_days_validation(client):
-    resp = client.post("/predict", json={
-        "sku_id": "SKU_001",
-        "store_id": "S01",
-        "forecast_date": "2023-04-01",
-        "horizon_days": 0,  # below minimum of 1
-    })
-    assert resp.status_code == 422
+def test_batch(api, raw_df):
+    client, _, _ = api
+    reqs = [{"sku_id": s, "store_id": st, "forecast_date": _next_day(raw_df)}
+            for s in ["SKU_001", "SKU_002", "SKU_003"] for st in ["S01", "S02"]]
+    reqs.append({"sku_id": "SKU_001", "store_id": "S01", "forecast_date": _next_day(raw_df),
+                 "planned_promotions": [_next_day(raw_df)]})
+    r = client.post("/batch", json={"requests": reqs})
+    assert r.status_code == 200
+    results = r.json()["results"]
+    assert len(results) == 7
+    assert [x["sku_id"] for x in results] == [q["sku_id"] for q in reqs]
 
 
-def test_unknown_sku_returns_422(client):
-    resp = client.post("/predict", json={
-        "sku_id": "DOES_NOT_EXIST",
-        "store_id": "S01",
-        "forecast_date": "2023-04-01",
-    })
-    assert resp.status_code == 422
+def test_validation_errors(api, raw_df):
+    client, _, _ = api
+    assert client.post("/predict", json={"sku_id": "SKU_001", "store_id": "S01",
+                                         "forecast_date": _next_day(raw_df),
+                                         "horizon_days": 0}).status_code == 422
+    assert client.post("/predict", json={"sku_id": "NOPE", "store_id": "S01",
+                                         "forecast_date": _next_day(raw_df)}).status_code == 422
+
+
+def test_api_key_enforced(api, raw_df, monkeypatch):
+    client, main, _ = api
+    monkeypatch.setattr(main, "API_KEY", "secret")
+    payload = {"sku_id": "SKU_001", "store_id": "S01", "forecast_date": _next_day(raw_df)}
+    assert client.post("/predict", json=payload).status_code == 401
+    assert client.post("/predict", json=payload, headers={"X-API-Key": "secret"}).status_code == 200
+
+
+def test_shadow_challenger_logged(api, raw_df, loaded_model):
+    from dataclasses import replace
+
+    client, main, db = api
+    main.state.challenger = replace(loaded_model, version="8")
+    client.post("/predict", json={"sku_id": "SKU_003", "store_id": "S02",
+                                  "forecast_date": _next_day(raw_df)})
+    import sqlite3
+    roles = dict(sqlite3.connect(db).execute(
+        "SELECT role, model_version FROM requests").fetchall())
+    assert roles == {"champion": "7", "shadow": "8"}
